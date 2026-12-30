@@ -121,14 +121,35 @@
 
   const biliPageMeta = {
     bvid: '',
+    aid: '',
     cid: 0,
+    epId: '',
     title: '',
     partTitle: '',
     partIndex: 1,
     author: '',
     cover: '',
-    duration: 0
+    duration: 0,
+    pages: []
   };
+
+  function getBiliUrlIdentity() {
+    const pathname = location.pathname || '';
+    const bvMatch = pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+    const epMatch = pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+    let part = 1;
+    try {
+      const p = parseInt(new URLSearchParams(location.search).get('p') || '1', 10);
+      if (Number.isFinite(p) && p > 0) part = p;
+    } catch (_) {}
+    return {
+      urlBvid: bvMatch ? bvMatch[1] : '',
+      urlEpId: epMatch ? epMatch[1] : '',
+      urlPart: part
+    };
+  }
+
+  const initialBiliIdentity = IS_BILI ? getBiliUrlIdentity() : { urlBvid: '', urlEpId: '', urlPart: 1 };
 
   function postToBridge(type, payload) {
     if (!payload) return;
@@ -997,16 +1018,59 @@
     });
   }
 
-  function updateBiliMetaFromVideoData(vd, outMedia) {
+  function resetBiliMetaIfTargetChanged(urlBvid, urlEpId, urlPart) {
+    const targetChanged =
+      (urlBvid && biliPageMeta.bvid && biliPageMeta.bvid !== urlBvid) ||
+      (urlEpId && biliPageMeta.epId && biliPageMeta.epId !== urlEpId) ||
+      (!urlBvid && !urlEpId && (biliPageMeta.bvid || biliPageMeta.epId));
+    if (targetChanged) {
+      biliPageMeta.bvid = urlBvid || '';
+      biliPageMeta.aid = '';
+      biliPageMeta.cid = 0;
+      biliPageMeta.epId = urlEpId || '';
+      biliPageMeta.title = '';
+      biliPageMeta.partTitle = '';
+      biliPageMeta.partIndex = urlPart || 1;
+      biliPageMeta.author = '';
+      biliPageMeta.cover = '';
+      biliPageMeta.duration = 0;
+      biliPageMeta.pages = [];
+      return;
+    }
+    if (urlBvid && !biliPageMeta.bvid) biliPageMeta.bvid = urlBvid;
+    if (urlEpId && !biliPageMeta.epId) biliPageMeta.epId = urlEpId;
+    if (urlPart && biliPageMeta.partIndex !== urlPart) {
+      biliPageMeta.partIndex = urlPart;
+      biliPageMeta.partTitle = '';
+      biliPageMeta.cid = 0;
+      if (Array.isArray(biliPageMeta.pages) && biliPageMeta.pages.length > 0) {
+        const matched = biliPageMeta.pages.find(function (p) { return p.page === urlPart; });
+        if (matched) {
+          biliPageMeta.partTitle = matched.part ? String(matched.part).trim() : '';
+          biliPageMeta.cid = Number(matched.cid) || 0;
+          biliPageMeta.duration = Number(matched.duration) || biliPageMeta.duration;
+        }
+      }
+    }
+  }
+
+  function updateBiliMetaFromVideoData(vd, outMedia, outHints) {
     if (!vd || typeof vd !== 'object') return;
+    const id = getBiliUrlIdentity();
+    resetBiliMetaIfTargetChanged(id.urlBvid, id.urlEpId, id.urlPart);
+    // Reject prefetched/hovered video metadata that does not match the current video page
+    if (id.urlBvid && vd.bvid && String(vd.bvid) !== id.urlBvid) return;
+
     if (vd.bvid) biliPageMeta.bvid = String(vd.bvid);
+    if (vd.aid) biliPageMeta.aid = String(vd.aid);
     if (vd.cid) biliPageMeta.cid = Number(vd.cid) || biliPageMeta.cid;
     if (vd.title) biliPageMeta.title = String(vd.title).trim();
     if (vd.pic) biliPageMeta.cover = stripBiliImageResizeLocal(vd.pic);
     if (vd.duration) biliPageMeta.duration = Number(vd.duration) || biliPageMeta.duration;
     if (vd.owner && vd.owner.name) biliPageMeta.author = String(vd.owner.name).trim();
+    if (Array.isArray(vd.pages)) biliPageMeta.pages = vd.pages;
 
-    const pIdx = getBiliPartIndex();
+    const pIdx = id.urlPart || getBiliPartIndex();
     biliPageMeta.partIndex = pIdx;
     biliPageMeta.partTitle = '';
     if (Array.isArray(vd.pages) && vd.pages.length > 1) {
@@ -1016,6 +1080,16 @@
         biliPageMeta.cid = Number(matched.cid) || biliPageMeta.cid;
         biliPageMeta.duration = Number(matched.duration) || biliPageMeta.duration;
       }
+    }
+
+    if (outHints && biliPageMeta.bvid && biliPageMeta.title) {
+      outHints.push({
+        awemeId: biliPageMeta.bvid,
+        title: getBiliCombinedTitle(),
+        author: biliPageMeta.author,
+        cover: biliPageMeta.cover,
+        ts: Date.now()
+      });
     }
     if (outMedia) emitBiliCoverIfPresent(outMedia);
   }
@@ -1029,19 +1103,46 @@
     return t;
   }
 
-  function extractBiliPlayInfo(playData, outMedia) {
+  function parseBiliRequestParams(reqUrl) {
+    const out = { bvid: '', aid: '', cid: 0, epId: '' };
+    if (!reqUrl) return out;
+    try {
+      const u = new URL(reqUrl, location.href);
+      out.bvid = u.searchParams.get('bvid') || '';
+      out.aid = u.searchParams.get('avid') || u.searchParams.get('aid') || '';
+      out.cid = parseInt(u.searchParams.get('cid') || '0', 10) || 0;
+      out.epId = u.searchParams.get('ep_id') || '';
+    } catch (_) {}
+    return out;
+  }
+
+  function extractBiliPlayInfo(playData, outMedia, reqUrl) {
     if (!playData || typeof playData !== 'object') return;
     const payload = playData.data || playData.result || playData;
     if (!payload || typeof payload !== 'object') return;
-    // Bangumi v2 wraps inside video_info
     const info = payload.video_info && typeof payload.video_info === 'object' ? payload.video_info : payload;
 
-    const title = getBiliCombinedTitle();
-    const author = biliPageMeta.author || '';
-    const cover = biliPageMeta.cover || '';
-    const bvidMatch = location.pathname.match(/(BV[a-zA-Z0-9]+)/);
-    const bvid = biliPageMeta.bvid || (bvidMatch ? bvidMatch[1] : 'bili');
-    const pIdx = biliPageMeta.partIndex || getBiliPartIndex();
+    const pageId = getBiliUrlIdentity();
+    resetBiliMetaIfTargetChanged(pageId.urlBvid, pageId.urlEpId, pageId.urlPart);
+    const reqParams = parseBiliRequestParams(reqUrl);
+
+    // Strictly reject prefetched / hover-preview / next-episode playurl responses
+    if (pageId.urlBvid) {
+      if (reqParams.bvid && reqParams.bvid !== pageId.urlBvid) return;
+      if (reqParams.aid && biliPageMeta.bvid === pageId.urlBvid && biliPageMeta.aid && reqParams.aid !== biliPageMeta.aid) return;
+      if (reqParams.cid && biliPageMeta.bvid === pageId.urlBvid && biliPageMeta.cid && reqParams.cid !== biliPageMeta.cid) return;
+    } else if (pageId.urlEpId) {
+      if (reqParams.epId && reqParams.epId !== pageId.urlEpId) return;
+    }
+
+    const isOnDetailPage = !!(pageId.urlBvid || pageId.urlEpId);
+    const title = isOnDetailPage ? getBiliCombinedTitle() : '';
+    const author = isOnDetailPage ? (biliPageMeta.author || '') : '';
+    const cover = isOnDetailPage ? (biliPageMeta.cover || '') : '';
+    const bvid = pageId.urlBvid || reqParams.bvid || (reqParams.aid ? 'aid_' + reqParams.aid : 'bili');
+    const epId = pageId.urlEpId || reqParams.epId || '';
+    const pIdx = pageId.urlPart || getBiliPartIndex();
+    const idPrefix = epId ? ('ep' + epId) : (bvid + '_p' + pIdx);
 
     if (info.dash && typeof info.dash === 'object') {
       const dash = info.dash;
@@ -1120,7 +1221,7 @@
             height: v.height,
             duration: Math.round(durSec * 10) / 10,
             size: estSize,
-            awemeId: bvid + '_p' + pIdx + '_q' + v.qn + '_' + v.codec,
+            awemeId: idPrefix + '_q' + v.qn + '_' + v.codec,
             title: title,
             author: author,
             cover: cover,
@@ -1148,7 +1249,7 @@
         quality: BILI_QN_LABELS[Number(info.quality)] || '',
         size: Number(d.size) || 0,
         duration: d.length ? Math.round((Number(d.length) / 1000) * 10) / 10 : biliPageMeta.duration || 0,
-        awemeId: bvid + '_p' + pIdx + '_durl',
+        awemeId: idPrefix + '_durl',
         title: title,
         author: author,
         cover: cover,
@@ -1239,30 +1340,49 @@
   function scanBiliInitialState() {
     if (!IS_BILI) return;
     try {
+      const pageId = getBiliUrlIdentity();
+      resetBiliMetaIfTargetChanged(pageId.urlBvid, pageId.urlEpId, pageId.urlPart);
       const outMedia = [];
+      const outHints = [];
       const init = window.__INITIAL_STATE__;
+      let initMatchesCurrent = false;
+
       if (init && typeof init === 'object') {
-        if (init.videoData) {
-          updateBiliMetaFromVideoData(init.videoData, outMedia);
+        if (init.videoData && (!pageId.urlBvid || String(init.videoData.bvid) === pageId.urlBvid)) {
+          updateBiliMetaFromVideoData(init.videoData, outMedia, outHints);
+          initMatchesCurrent = true;
         }
         if (init.epInfo && typeof init.epInfo === 'object') {
-          if (init.epInfo.bvid) biliPageMeta.bvid = String(init.epInfo.bvid);
-          if (init.epInfo.cid) biliPageMeta.cid = Number(init.epInfo.cid) || biliPageMeta.cid;
-          const mainTitle = (init.mediaInfo && init.mediaInfo.title) || (init.h1Title || '');
-          const epTitle = init.epInfo.share_copy || init.epInfo.long_title || init.epInfo.titleFormat || '';
-          if (epTitle || mainTitle) biliPageMeta.title = (epTitle || mainTitle).trim();
-          if (init.epInfo.cover) {
-            biliPageMeta.cover = stripBiliImageResizeLocal(init.epInfo.cover);
-            emitBiliCoverIfPresent(outMedia);
+          const epIdStr = init.epInfo.id ? String(init.epInfo.id) : '';
+          if (!pageId.urlEpId || epIdStr === pageId.urlEpId) {
+            if (epIdStr) biliPageMeta.epId = epIdStr;
+            if (init.epInfo.bvid) biliPageMeta.bvid = String(init.epInfo.bvid);
+            if (init.epInfo.cid) biliPageMeta.cid = Number(init.epInfo.cid) || biliPageMeta.cid;
+            const mainTitle = (init.mediaInfo && init.mediaInfo.title) || (init.h1Title || '');
+            const epTitle = init.epInfo.share_copy || init.epInfo.long_title || init.epInfo.titleFormat || '';
+            if (epTitle || mainTitle) biliPageMeta.title = (epTitle || mainTitle).trim();
+            if (init.epInfo.cover) {
+              biliPageMeta.cover = stripBiliImageResizeLocal(init.epInfo.cover);
+              emitBiliCoverIfPresent(outMedia);
+            }
+            initMatchesCurrent = true;
           }
         }
         if (init.detail && Array.isArray(init.detail.modules)) {
           extractBiliOpus({ detail: init.detail }, outMedia);
         }
       }
-      if (window.__playinfo__ && typeof window.__playinfo__ === 'object') {
-        extractBiliPlayInfo(window.__playinfo__, outMedia);
+
+      // Only read SSR window.__playinfo__ when it strictly matches the initial page load & part
+      const isStillInitialPart =
+        (!pageId.urlBvid || pageId.urlBvid === initialBiliIdentity.urlBvid) &&
+        (!pageId.urlEpId || pageId.urlEpId === initialBiliIdentity.urlEpId) &&
+        pageId.urlPart === initialBiliIdentity.urlPart;
+
+      if (isStillInitialPart && initMatchesCurrent && window.__playinfo__ && typeof window.__playinfo__ === 'object') {
+        extractBiliPlayInfo(window.__playinfo__, outMedia, '');
       }
+      if (outHints.length) emitMetaHints(outHints);
       if (outMedia.length) emitMediaBatch(outMedia);
     } catch (_) {}
   }
@@ -1432,9 +1552,9 @@
     // Bilibili targeted routing
     if (IS_BILI) {
       if (/\/x\/web-interface\/(?:wbi\/)?view/i.test(urlStr) && data.data) {
-        updateBiliMetaFromVideoData(data.data, outMedia);
+        updateBiliMetaFromVideoData(data.data, outMedia, outHints);
       } else if (/\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/web\/(?:v2\/)?playurl|pugv\/player\/web\/playurl)/i.test(urlStr)) {
-        extractBiliPlayInfo(data, outMedia);
+        extractBiliPlayInfo(data, outMedia, urlStr);
       } else if (/\/x\/polymer\/web-dynamic\/v1\/detail/i.test(urlStr)) {
         extractBiliOpus(data, outMedia);
       } else if (/\/pgc\/view\/web\/season/i.test(urlStr) && data.result && data.result.cover) {

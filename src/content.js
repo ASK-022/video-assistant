@@ -778,8 +778,17 @@
     if (xhs) return xhs[1];
     const dy = p.match(/\/video\/(\d{10,})/);
     if (dy) return dy[1];
-    const bili = p.match(/(BV[a-zA-Z0-9]+)/);
-    if (bili) return bili[1];
+    const bili = p.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+    if (bili) {
+      let part = 1;
+      try {
+        const pv = parseInt(new URLSearchParams(location.search).get('p') || '1', 10);
+        if (Number.isFinite(pv) && pv > 0) part = pv;
+      } catch (_) {}
+      return bili[1] + '_p' + part;
+    }
+    const ep = p.match(/\/bangumi\/play\/ep(\d+)/i);
+    if (ep) return 'ep' + ep[1];
     return '';
   }
 

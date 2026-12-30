@@ -43,6 +43,22 @@ let tabMetaHints = {}; // tabId -> MetaHint[]
 let tabMseInfo = {}; // tabId -> { blobUrl, hasVideoBuffer, hasAudioBuffer, isSplitDash, ts }
 let tabLastAudioTs = {}; // tabId -> number
 let tabOriginMap = {}; // tabId -> origin string
+let tabRouteKeyMap = {}; // tabId -> Bilibili BV+P / EP route key
+
+function getTabRouteKey(url) {
+  const parsed = S.safeParseUrl(url);
+  if (!parsed) return '';
+  if (S.isBiliHost(parsed.hostname)) {
+    const bv = parsed.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+    if (bv) {
+      const p = parseInt(parsed.searchParams.get('p') || '1', 10) || 1;
+      return 'bili:' + bv[1] + '_p' + p;
+    }
+    const ep = parsed.pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+    if (ep) return 'bili:ep' + ep[1];
+  }
+  return '';
+}
 
 const reqHeadersCache = new Map();
 const activeDownloads = {};
@@ -205,6 +221,7 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabMseInfo[tabId];
   delete tabLastAudioTs[tabId];
   delete tabOriginMap[tabId];
+  delete tabRouteKeyMap[tabId];
   schedulePersist();
 });
 
@@ -220,7 +237,12 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
   if (!parsed) return;
   ensureHydrated().then(function () {
     const prevOrigin = tabOriginMap[tabId];
-    if (prevOrigin && prevOrigin !== parsed.origin) {
+    const nextRouteKey = getTabRouteKey(changeInfo.url);
+    const prevRouteKey = tabRouteKeyMap[tabId] || '';
+    const originChanged = prevOrigin && prevOrigin !== parsed.origin;
+    const biliRouteChanged = prevRouteKey && nextRouteKey && prevRouteKey !== nextRouteKey;
+
+    if (originChanged || biliRouteChanged) {
       tabMedia[tabId] = [];
       tabMetaHints[tabId] = [];
       tabMseInfo[tabId] = null;
@@ -228,6 +250,7 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
       notifyTabMediaUpdated(tabId);
     }
     tabOriginMap[tabId] = parsed.origin;
+    if (nextRouteKey) tabRouteKeyMap[tabId] = nextRouteKey;
     schedulePersist();
   });
 });
@@ -239,7 +262,10 @@ function enrichItemWithHints(tabId, item) {
   let matched = null;
   for (let i = 0; i < hints.length; i++) {
     const h = hints[i];
-    if (item.awemeId && h.awemeId && String(item.awemeId) === String(h.awemeId)) {
+    if (
+      item.awemeId && h.awemeId &&
+      (String(item.awemeId) === String(h.awemeId) || String(item.awemeId).startsWith(String(h.awemeId) + '_'))
+    ) {
       matched = h;
       break;
     }
@@ -475,10 +501,9 @@ chrome.webRequest.onHeadersReceived.addListener(
         const tabHost = tabParsed ? tabParsed.hostname : '';
         const existingList = tabMedia[details.tabId] || [];
 
-        // Suppress raw .m4s fragments on Bilibili when structured DASH mux entries exist
+        // Always suppress raw .m4s fragments on Bilibili (incomplete single-track chunks)
         if (S.isBiliHost(tabHost) && S.isM4sUrl(url)) {
-          const hasDash = existingList.some(function (it) { return it.mediaType === 'dash'; });
-          if (hasDash) return;
+          return;
         }
 
         const minBytes = Math.max(0, Number(settings.minVideoSizeKB) || 100) * 1024;
@@ -799,10 +824,21 @@ function resolveActiveVideoItem(tabId, videoHint, settings) {
   // Prioritize exact note/video ID match (e.g. currently opened Xiaohongshu / Douyin / Bilibili item)
   if (videoHint && videoHint.currentNoteId) {
     const cid = String(videoHint.currentNoteId);
-    const byId = videos.find(function (it) {
+    const matched = videos.filter(function (it) {
       return it.awemeId && (String(it.awemeId) === cid || String(it.awemeId).startsWith(cid + '_'));
     });
-    if (byId) return byId;
+    if (matched.length) {
+      if (!settings || settings.preferH264 !== false) {
+        const h264 = matched.find(function (it) { return it.codec === 'H.264'; });
+        if (h264) return h264;
+      }
+      return matched[0];
+    }
+    // Safety guard: never download an unrelated video on a Bilibili BV/EP detail page
+    const pageParsed = S.safeParseUrl(videoHint.pageUrl || '');
+    if (pageParsed && S.isBiliHost(pageParsed.hostname) && (cid.startsWith('BV') || cid.startsWith('ep'))) {
+      return null;
+    }
   }
 
   // Prefer structured Bilibili DASH items respecting preferH264
@@ -963,7 +999,8 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     }
     ensureHydrated().then(function () {
       let changed = false;
-      for (let i = 0; i < msg.items.length; i++) {
+      // Insert in reverse so msg.items[0] (highest-priority H.264 / quality) stays at index 0
+      for (let i = msg.items.length - 1; i >= 0; i--) {
         if (addOrMergeMedia(tabId, msg.items[i])) changed = true;
       }
       if (changed) notifyTabMediaUpdated(tabId);
