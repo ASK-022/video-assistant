@@ -261,18 +261,21 @@
     return null;
   }
 
-  function sanitizeFilename(name, fallback) {
+  function sanitizeFilename(name, fallback, maxLen) {
     const fb = fallback || 'video';
+    const limit = Number.isFinite(maxLen) && maxLen > 0 ? maxLen : 80;
     if (!name || typeof name !== 'string') return fb;
     let cleaned = name
+      .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/[\x00-\x1f\x7f]/g, '')
       .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\.{2,}/g, '_')
       .replace(/\s+/g, ' ')
       .replace(/^[.\s_]+/, '')
       .replace(/[.\s_]+$/, '');
-    if (cleaned.length > 80) {
-      cleaned = cleaned.slice(0, 80).replace(/[.\s_]+$/, '');
+    if (cleaned.length > limit) {
+      cleaned = cleaned.slice(0, limit).replace(/[.\s_]+$/, '');
     }
     if (!cleaned || WINDOWS_RESERVED_RE.test(cleaned)) {
       cleaned = fb;
@@ -322,50 +325,63 @@
     const folder = sanitizeFilename(cfg.folderName, '视频助手');
     const dateDir = cfg.useDateSubfolder ? formatDateStamp(Date.now()) : '';
 
-    const rawTitle = (item && item.title) ? String(item.title).trim() : '';
+    let rawTitle = (item && item.title) ? String(item.title).trim() : '';
+    const isBili = item && item.platform === 'bilibili';
+    if (isBili && rawTitle) {
+      rawTitle = rawTitle.replace(/[\s_-]*(?:哔哩哔哩|bilibili|番剧|国创|电影).*$/i, '').trim();
+      if (/^(?:哔哩哔哩|bilibili)/i.test(rawTitle) || rawTitle.includes('干杯~') || rawTitle.includes('(゜-゜)')) {
+        rawTitle = '';
+      }
+    }
     const rawAuthor = (item && item.author) ? String(item.author).trim() : '';
-    const idTail = item && item.awemeId ? String(item.awemeId).slice(-6) : formatTimeStamp(Date.now());
-    const fallbackTitle = (item && item.siteLabel ? item.siteLabel : '视频') + '_' + idTail;
+    const rawId = item && item.awemeId ? String(item.awemeId) : '';
+    const idTail = rawId
+      ? (/^(?:BV|ep)/i.test(rawId) ? rawId.split('_')[0] : rawId.slice(-6))
+      : formatTimeStamp(Date.now());
+    const fallbackTitle = (item && item.siteLabel ? item.siteLabel : (isBili ? '哔哩哔哩' : '视频')) + '_' + idTail;
 
-    let baseName = '';
+    let mainPart = '';
     if (cfg.filenameTemplate === 'author_title') {
       if (rawAuthor && rawTitle) {
-        baseName = rawAuthor + '_' + rawTitle;
+        mainPart = rawAuthor + '_' + rawTitle;
       } else if (rawTitle) {
-        baseName = rawTitle;
+        mainPart = rawTitle;
       } else if (rawAuthor) {
-        baseName = rawAuthor + '_' + idTail;
+        mainPart = rawAuthor + '_' + idTail;
       } else {
-        baseName = fallbackTitle;
+        mainPart = fallbackTitle;
       }
     } else if (cfg.filenameTemplate === 'title_time') {
-      baseName = (rawTitle || fallbackTitle) + '_' + formatTimeStamp(Date.now());
+      mainPart = (rawTitle || fallbackTitle) + '_' + formatTimeStamp(Date.now());
     } else {
-      baseName = rawTitle || fallbackTitle;
+      mainPart = rawTitle || fallbackTitle;
     }
 
+    let suffixText = '';
     if (item && item.mediaType === 'dash' && item.quality) {
       const qTag = sanitizeFilename(String(item.quality).replace(/\s+/g, ''), '');
-      if (qTag && !baseName.includes(qTag)) {
-        baseName += '_' + qTag;
+      if (qTag && !mainPart.includes(qTag)) {
+        suffixText += '_' + qTag;
       }
     }
 
     if (item && item.isLivePhoto && typeof item.livePhotoIndex === 'number') {
       const lpTag = '实况' + (item.livePhotoIndex + 1);
-      if (!baseName.includes(lpTag)) baseName += '_' + lpTag;
+      if (!mainPart.includes(lpTag)) suffixText += '_' + lpTag;
     }
 
     if (item && item.mediaType === 'image') {
       if (item.isCover) {
-        if (!baseName.includes('封面')) baseName += '_封面';
+        if (!mainPart.includes('封面')) suffixText += '_封面';
       } else if (typeof item.imageIndex === 'number') {
         const imgTag = '原图' + (item.imageIndex + 1);
-        if (!baseName.includes(imgTag)) baseName += '_' + imgTag;
+        if (!mainPart.includes(imgTag)) suffixText += '_' + imgTag;
       }
     }
 
-    const safeBase = sanitizeFilename(baseName, fallbackTitle);
+    const mainMax = suffixText ? Math.max(40, 80 - suffixText.length) : 80;
+    const safeMain = sanitizeFilename(mainPart, fallbackTitle, mainMax);
+    const safeBase = sanitizeFilename(safeMain + suffixText, fallbackTitle, 96);
     const ext = inferExtension(item, overrideExt);
     const parts = [folder];
     if (dateDir) parts.push(dateDir);

@@ -369,8 +369,14 @@
   function normalizeDuration(val) {
     const num = Number(val);
     if (!Number.isFinite(num) || num <= 0) return 0;
-    if (num > 3600 * 5) return Math.round((num / 1000) * 10) / 10;
+    if (num > 3600) return Math.round((num / 1000) * 10) / 10;
     return Math.round(num * 10) / 10;
+  }
+
+  function normalizeDouyinDuration(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return num >= 600 ? Math.round((num / 1000) * 10) / 10 : Math.round(num * 10) / 10;
   }
 
   function formatQualityLabel(width, height) {
@@ -753,7 +759,9 @@
     if (v && typeof v === 'object' && !isImagePost) {
       const width = Number(v.width) || 0;
       const height = Number(v.height) || 0;
-      const duration = normalizeDuration(v.duration || target.duration);
+      const duration = IS_DOUYIN
+        ? normalizeDouyinDuration(v.duration || target.duration)
+        : normalizeDuration(v.duration || target.duration);
       const vmParsed = parseDouyinVideoModel(v);
       const dashAudioUrl = extractDouyinDashAudio(v) || vmParsed.dashAudio || '';
       const dashAudioFallbacks = vmParsed.dashAudioFallbacks || [];
@@ -1270,15 +1278,33 @@
     }
   }
 
+  let prevBiliTargetTitle = '';
+  let prevBiliTargetAuthor = '';
+
+  function cleanBiliTitle(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const cleaned = raw
+      .trim()
+      .replace(/[\s_-]*(?:哔哩哔哩|bilibili|番剧|国创|电影).*$/i, '')
+      .trim();
+    if (!cleaned) return '';
+    if (/^(?:哔哩哔哩|bilibili)/i.test(cleaned) || cleaned.includes('干杯~') || cleaned.includes('(゜-゜)')) {
+      return '';
+    }
+    return cleaned;
+  }
+
   function refreshBiliMetaFromDom() {
     if (!IS_BILI) return;
     if (!biliPageMeta.title) {
-      const h1 = document.querySelector('h1.video-title, .video-title, [class*="mediainfo_mediaTitle"]');
-      if (h1 && h1.textContent) biliPageMeta.title = h1.textContent.trim().slice(0, 120);
+      const h1 = document.querySelector('h1.video-title, .video-info-title h1, #viewbox_report h1, [class*="mediainfo_mediaTitle"]');
+      const domTitle = h1 && h1.textContent ? cleanBiliTitle(h1.textContent.slice(0, 120)) : '';
+      if (domTitle && domTitle !== prevBiliTargetTitle) biliPageMeta.title = domTitle;
     }
     if (!biliPageMeta.author) {
-      const up = document.querySelector('.up-name, .up-detail-top .name, [class*="upname"]');
-      if (up && up.textContent) biliPageMeta.author = up.textContent.trim().slice(0, 60);
+      const up = document.querySelector('.up-info-container .up-name, .up-detail-top .up-name, .up-detail-top .name, .membersinfo-upcard .staff-name, [class*="upinfo_upName"]');
+      const domAuthor = up && up.textContent ? up.textContent.trim().slice(0, 60) : '';
+      if (domAuthor && domAuthor !== prevBiliTargetAuthor) biliPageMeta.author = domAuthor;
     }
   }
 
@@ -1309,6 +1335,8 @@
       (urlEpId && biliPageMeta.epId && biliPageMeta.epId !== urlEpId) ||
       (!urlBvid && !urlEpId && (biliPageMeta.bvid || biliPageMeta.epId));
     if (targetChanged) {
+      if (biliPageMeta.title) prevBiliTargetTitle = biliPageMeta.title;
+      if (biliPageMeta.author) prevBiliTargetAuthor = biliPageMeta.author;
       biliPageMeta.bvid = urlBvid || '';
       biliPageMeta.aid = '';
       biliPageMeta.cid = 0;
@@ -1339,7 +1367,9 @@
     }
   }
 
-  function updateBiliMetaFromVideoData(vd, outMedia, outHints) {
+  function updateBiliMetaFromVideoData(rawVd, outMedia, outHints, extraCard) {
+    if (!rawVd || typeof rawVd !== 'object') return;
+    const vd = (rawVd.View || rawVd.view) || rawVd;
     if (!vd || typeof vd !== 'object') return;
     const id = getBiliUrlIdentity();
     resetBiliMetaIfTargetChanged(id.urlBvid, id.urlEpId, id.urlPart);
@@ -1352,8 +1382,13 @@
     if (vd.title) biliPageMeta.title = String(vd.title).trim();
     if (vd.pic) biliPageMeta.cover = stripBiliImageResizeLocal(vd.pic);
     if (vd.duration) biliPageMeta.duration = Number(vd.duration) || biliPageMeta.duration;
-    if (vd.owner && vd.owner.name) biliPageMeta.author = String(vd.owner.name).trim();
+    const ownerName = (vd.owner && vd.owner.name) ||
+      (rawVd.Card && rawVd.Card.card && rawVd.Card.card.name) ||
+      (extraCard && extraCard.name) || '';
+    if (ownerName) biliPageMeta.author = String(ownerName).trim();
     if (Array.isArray(vd.pages)) biliPageMeta.pages = vd.pages;
+    if (biliPageMeta.title) prevBiliTargetTitle = '';
+    if (biliPageMeta.author) prevBiliTargetAuthor = '';
 
     const pIdx = id.urlPart || getBiliPartIndex();
     biliPageMeta.partIndex = pIdx;
@@ -1369,10 +1404,12 @@
 
     if (outHints && biliPageMeta.bvid && biliPageMeta.title) {
       outHints.push({
-        awemeId: biliPageMeta.bvid,
+        awemeId: biliPageMeta.bvid + '_p' + biliPageMeta.partIndex,
+        bvid: biliPageMeta.bvid,
         title: getBiliCombinedTitle(),
         author: biliPageMeta.author,
         cover: biliPageMeta.cover,
+        authoritative: true,
         ts: Date.now()
       });
     }
@@ -1381,8 +1418,9 @@
 
   function getBiliCombinedTitle() {
     refreshBiliMetaFromDom();
-    let t = biliPageMeta.title || document.title.replace(/_哔哩哔哩.*$/, '').replace(/-番剧.*$/, '').trim();
-    if (biliPageMeta.partTitle && biliPageMeta.partTitle !== t) {
+    const docClean = cleanBiliTitle(document.title);
+    let t = biliPageMeta.title || (docClean && docClean !== prevBiliTargetTitle ? docClean : '');
+    if (t && biliPageMeta.partTitle && biliPageMeta.partTitle !== t) {
       t = t + '_P' + biliPageMeta.partIndex + '_' + biliPageMeta.partTitle;
     }
     return t;
@@ -1650,6 +1688,17 @@
               biliPageMeta.cover = stripBiliImageResizeLocal(init.epInfo.cover);
               emitBiliCoverIfPresent(outMedia);
             }
+            if (epIdStr && biliPageMeta.title) {
+              prevBiliTargetTitle = '';
+              outHints.push({
+                awemeId: 'ep' + epIdStr,
+                title: biliPageMeta.title,
+                author: biliPageMeta.author || '',
+                cover: biliPageMeta.cover || '',
+                authoritative: true,
+                ts: Date.now()
+              });
+            }
             initMatchesCurrent = true;
           }
         }
@@ -1842,10 +1891,40 @@
         extractBiliPlayInfo(data, outMedia, urlStr);
       } else if (/\/x\/polymer\/web-dynamic\/v1\/detail/i.test(urlStr)) {
         extractBiliOpus(data, outMedia);
-      } else if (/\/pgc\/view\/web\/season/i.test(urlStr) && data.result && data.result.cover) {
-        biliPageMeta.title = data.result.title || biliPageMeta.title;
-        biliPageMeta.cover = stripBiliImageResizeLocal(data.result.cover);
-        emitBiliCoverIfPresent(outMedia);
+      } else if (/\/pgc\/view\/web\/season/i.test(urlStr) && data.result) {
+        const resObj = data.result;
+        const pageId = getBiliUrlIdentity();
+        const seasonTitle = resObj.title ? String(resObj.title).trim() : '';
+        let epTitle = '';
+        let epCover = '';
+        if (pageId.urlEpId && Array.isArray(resObj.episodes)) {
+          const ep = resObj.episodes.find(function (e) { return e && String(e.id || e.ep_id) === pageId.urlEpId; });
+          if (ep) {
+            epTitle = (ep.share_copy || ep.long_title || ep.title || '').trim();
+            if (ep.cover) epCover = stripBiliImageResizeLocal(ep.cover);
+          }
+        }
+        const combined = epTitle && seasonTitle && !epTitle.includes(seasonTitle)
+          ? (seasonTitle + '_' + epTitle)
+          : (epTitle || seasonTitle);
+        if (combined) {
+          biliPageMeta.title = combined;
+          prevBiliTargetTitle = '';
+        }
+        if (epCover || resObj.cover) {
+          biliPageMeta.cover = epCover || stripBiliImageResizeLocal(resObj.cover);
+          emitBiliCoverIfPresent(outMedia);
+        }
+        if (pageId.urlEpId && biliPageMeta.title) {
+          outHints.push({
+            awemeId: 'ep' + pageId.urlEpId,
+            title: biliPageMeta.title,
+            author: biliPageMeta.author || '',
+            cover: biliPageMeta.cover || '',
+            authoritative: true,
+            ts: Date.now()
+          });
+        }
       }
       if (outHints.length) emitMetaHints(outHints);
       if (outMedia.length) emitMediaBatch(outMedia);
@@ -1853,6 +1932,9 @@
     }
 
     // Douyin + Compass suite
+    if (IS_DOUYIN && !isOnDouyinUserPage() && DOUYIN_USER_ONLY_API_RE.test(urlStr)) {
+      return;
+    }
     if (data.aweme_detail || data.awemeDetail) {
       extractFromAweme(data.aweme_detail || data.awemeDetail, outMedia, outHints);
     }
@@ -1896,6 +1978,11 @@
   }
 
   const NOISE_API_RE = /(?:slardar|mon\.zijieapi|mcs\.snssdk|log_pb|\/monitor\/|telemetry|beacon|heartbeat|abtest|\/comment\/|\/dm\/|danmaku|\/im\/|\/notice|\/unread|data\.bilibili\.com|cm\.bilibili\.com|\/x\/report|\/x\/click-interface|\/api\/sns\/web\/v\d+\/(?:comment|like|collect|unread|notification))/i;
+  const DOUYIN_USER_ONLY_API_RE = /\/aweme\/v\d+\/web\/(?:aweme\/(?:post|favorite|listcollection)|history\/read|user\/profile\/self)/i;
+
+  function isOnDouyinUserPage() {
+    return /^\/user\//i.test(location.pathname || '');
+  }
 
   function shouldPrecheckNetworkUrl(reqUrl) {
     const u = String(reqUrl || '');
@@ -1908,6 +1995,7 @@
       return /\/api\/sns\/web\//i.test(u);
     }
     if (IS_DOUYIN) {
+      if (!isOnDouyinUserPage() && DOUYIN_USER_ONLY_API_RE.test(u)) return false;
       return /\/aweme\/|\/feed|\/detail|\/post|\/mix|\/search|\/jingxuan|\/tab\/|\/module\/|\/video|\/item|\/webcast|\/recommend|\/channel/i.test(u);
     }
     return true;
@@ -2375,7 +2463,7 @@
           title: pickString(target, TITLE_KEYS),
           author: pickAuthor(target) || (target.authorInfo && pickString(target.authorInfo, AUTHOR_KEYS)) || '',
           cover: pickCover(target),
-          duration: normalizeDuration((target.video && target.video.duration) || target.duration)
+          duration: normalizeDouyinDuration((target.video && target.video.duration) || target.duration)
         };
         inspectedVideoMap.set(videoEl, info);
         lastResolvedVideoEl = videoEl;

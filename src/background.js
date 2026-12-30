@@ -44,6 +44,7 @@ let tabMseInfo = {}; // tabId -> { blobUrl, hasVideoBuffer, hasAudioBuffer, isSp
 let tabLastAudioTs = {}; // tabId -> number
 let tabOriginMap = {}; // tabId -> origin string
 let tabRouteKeyMap = {}; // tabId -> detail-page route key (dy/xhs/bili)
+let tabPageRouteMap = {}; // tabId -> page/section route key (dy/xhs/bili)
 let tabSplitCandidates = {}; // tabId -> recent split DASH track candidates
 let tabActiveVideo = {}; // tabId -> { awemeId, title, author, cover, duration, ts }
 let tabUrlMap = {}; // tabId -> { url, title }
@@ -78,6 +79,36 @@ function getRouteEntityId(routeKey) {
   if (!routeKey) return '';
   const idx = routeKey.indexOf(':');
   return idx >= 0 ? routeKey.slice(idx + 1) : '';
+}
+
+function getTabPageRouteKey(url) {
+  const parsed = S.safeParseUrl(url);
+  if (!parsed) return '';
+  const path = parsed.pathname.replace(/\/+$/, '') || '/';
+  if (S.isDouyinHost(parsed.hostname)) {
+    const dk = getTabRouteKey(url);
+    if (dk) return 'detail:' + dk;
+    const um = path.match(/^\/user\/([^/]+)/i);
+    if (um) return 'dy:page:/user/' + um[1] + ':' + (parsed.searchParams.get('showTab') || 'post');
+    const sm = path.match(/^\/search\/([^/]+)/i);
+    if (sm) return 'dy:page:/search/' + sm[1];
+    return 'dy:page:' + path;
+  }
+  if (S.isXhsHost(parsed.hostname)) {
+    const dk = getTabRouteKey(url);
+    if (dk) return 'detail:' + dk;
+    const um = path.match(/^\/user\/profile\/([^/]+)/i);
+    if (um) return 'xhs:page:/user/' + um[1];
+    if (path === '/search_result') return 'xhs:page:/search:' + (parsed.searchParams.get('keyword') || '');
+    return 'xhs:page:' + path;
+  }
+  if (S.isBiliHost(parsed.hostname)) {
+    const dk = getTabRouteKey(url);
+    if (dk) return 'detail:' + dk;
+    if (/^\/opus\/\d+|^\/read\/cv\d+/i.test(path)) return 'bili:detail:' + path;
+    return 'bili:page:' + parsed.hostname.toLowerCase() + path;
+  }
+  return '';
 }
 
 const reqHeadersCache = new Map();
@@ -255,6 +286,7 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabLastAudioTs[tabId];
   delete tabOriginMap[tabId];
   delete tabRouteKeyMap[tabId];
+  delete tabPageRouteMap[tabId];
   delete tabSplitCandidates[tabId];
   delete tabActiveVideo[tabId];
   delete tabUrlMap[tabId];
@@ -282,10 +314,13 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
     const prevOrigin = tabOriginMap[tabId];
     const nextRouteKey = getTabRouteKey(changeInfo.url);
     const prevRouteKey = tabRouteKeyMap[tabId] || '';
+    const nextPageKey = getTabPageRouteKey(changeInfo.url);
+    const prevPageKey = tabPageRouteMap[tabId] || '';
     const originChanged = prevOrigin && prevOrigin !== parsed.origin;
-    const detailRouteChanged = nextRouteKey && prevRouteKey !== nextRouteKey;
+    const pageRouteChanged = !!(prevPageKey && nextPageKey && prevPageKey !== nextPageKey);
+    const detailRouteChanged = !!(nextRouteKey && prevRouteKey !== nextRouteKey);
 
-    if (originChanged || detailRouteChanged) {
+    if (originChanged || pageRouteChanged || detailRouteChanged) {
       tabMedia[tabId] = [];
       tabMetaHints[tabId] = [];
       tabMseInfo[tabId] = null;
@@ -296,6 +331,7 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
     }
     tabOriginMap[tabId] = parsed.origin;
     tabRouteKeyMap[tabId] = nextRouteKey;
+    tabPageRouteMap[tabId] = nextPageKey;
     schedulePersist();
   });
 });
@@ -305,18 +341,33 @@ function enrichItemWithHints(tabId, item) {
   if (!hints.length) return item;
 
   let matched = null;
+  const itemAwemeId = item.awemeId ? String(item.awemeId) : '';
   for (let i = 0; i < hints.length; i++) {
     const h = hints[i];
     if (
-      item.awemeId && h.awemeId &&
-      (String(item.awemeId) === String(h.awemeId) || String(item.awemeId).startsWith(String(h.awemeId) + '_'))
+      itemAwemeId && h.awemeId &&
+      (itemAwemeId === String(h.awemeId) || itemAwemeId.startsWith(String(h.awemeId) + '_'))
     ) {
       matched = h;
       break;
     }
-    if (h.awemeId && h.awemeId.length >= 6 && item.url && item.url.includes(h.awemeId)) {
-      matched = h;
-      break;
+  }
+  if (!matched && itemAwemeId) {
+    for (let i = 0; i < hints.length; i++) {
+      const h = hints[i];
+      if (h.bvid && itemAwemeId.startsWith(String(h.bvid) + '_')) {
+        matched = h;
+        break;
+      }
+    }
+  }
+  if (!matched) {
+    for (let i = 0; i < hints.length; i++) {
+      const h = hints[i];
+      if (h.awemeId && h.awemeId.length >= 6 && item.url && item.url.includes(h.awemeId)) {
+        matched = h;
+        break;
+      }
     }
   }
 
@@ -343,9 +394,15 @@ function enrichItemWithHints(tabId, item) {
   }
 
   if (matched) {
-    if (!item.title && matched.title) item.title = matched.title;
-    if (!item.author && matched.author) item.author = matched.author;
-    if (!item.cover && matched.cover) item.cover = matched.cover;
+    if (matched.authoritative) {
+      if (matched.title) item.title = matched.title;
+      if (matched.author) item.author = matched.author;
+      if (matched.cover) item.cover = matched.cover;
+    } else {
+      if (!item.title && matched.title) item.title = matched.title;
+      if (!item.author && matched.author) item.author = matched.author;
+      if (!item.cover && matched.cover) item.cover = matched.cover;
+    }
     if (!item.awemeId && matched.awemeId) item.awemeId = matched.awemeId;
   }
   return item;
@@ -888,6 +945,18 @@ function buildFallbackReferers(item) {
 
 async function startDownloadForItem(item, tabId) {
   const settings = await getSettings();
+  enrichItemWithHints(tabId, item);
+  const pageParsed = S.safeParseUrl(item.pageUrl || '');
+  const isBiliItem = item.platform === 'bilibili' || (pageParsed && S.isBiliHost(pageParsed.hostname));
+  if (isBiliItem && (!item.title || /^(?:哔哩哔哩|bilibili)/i.test(item.title) || item.title.includes('干杯'))) {
+    const cachedTab = tabId >= 0 ? tabUrlMap[tabId] : null;
+    const rawTabTitle = cachedTab && cachedTab.title
+      ? String(cachedTab.title).replace(/[\s_-]*(?:哔哩哔哩|bilibili|番剧|国创|电影).*$/i, '').trim()
+      : '';
+    if (rawTabTitle && !/^(?:哔哩哔哩|bilibili)/i.test(rawTabTitle) && !rawTabTitle.includes('干杯')) {
+      item.title = rawTabTitle;
+    }
+  }
   const isDash = item.mediaType === 'dash';
   const useUrl = (isDash || settings.preferH264 || !item.altUrl) ? item.url : item.altUrl;
   const downloadId = makeId('dl');
@@ -1250,6 +1319,15 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       return false;
     }
     ensureHydrated().then(function () {
+      const senderUrl = sender && sender.tab && sender.tab.url;
+      if (senderUrl) {
+        const sp = S.safeParseUrl(senderUrl);
+        if (sp && !tabOriginMap[tabId]) tabOriginMap[tabId] = sp.origin;
+        if (!tabPageRouteMap[tabId]) {
+          const pk = getTabPageRouteKey(senderUrl);
+          if (pk) tabPageRouteMap[tabId] = pk;
+        }
+      }
       let changed = false;
       // Insert in reverse so msg.items[0] (highest-priority H.264 / quality) stays at index 0
       for (let i = msg.items.length - 1; i >= 0; i--) {
@@ -1277,12 +1355,17 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       if (arr.length > MAX_HINTS_PER_TAB) arr.length = MAX_HINTS_PER_TAB;
 
       const list = tabMedia[tabId] || [];
+      const hasAuthoritativeHint = msg.hints.some(function (h) { return h && h.authoritative; });
       let updated = false;
       list.forEach(function (item) {
-        if (!item.title || !item.author || !item.cover) {
+        if (!item.title || !item.author || !item.cover || hasAuthoritativeHint) {
           const prevTitle = item.title;
+          const prevAuthor = item.author;
+          const prevCover = item.cover;
           enrichItemWithHints(tabId, item);
-          if (item.title !== prevTitle) updated = true;
+          if (item.title !== prevTitle || item.author !== prevAuthor || item.cover !== prevCover) {
+            updated = true;
+          }
         }
       });
       if (updated) {
