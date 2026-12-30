@@ -1895,6 +1895,24 @@
     return /douyinvod|play_addr|play_url|video_url|m3u8|aweme_id|mp4_url|bytevcloudapi/i.test(text);
   }
 
+  const NOISE_API_RE = /(?:slardar|mon\.zijieapi|mcs\.snssdk|log_pb|\/monitor\/|telemetry|beacon|heartbeat|abtest|\/comment\/|\/dm\/|danmaku|\/im\/|\/notice|\/unread|data\.bilibili\.com|cm\.bilibili\.com|\/x\/report|\/x\/click-interface|\/api\/sns\/web\/v\d+\/(?:comment|like|collect|unread|notification))/i;
+
+  function shouldPrecheckNetworkUrl(reqUrl) {
+    const u = String(reqUrl || '');
+    if (!u) return true;
+    if (NOISE_API_RE.test(u)) return false;
+    if (IS_BILI) {
+      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season)/i.test(u);
+    }
+    if (IS_XHS) {
+      return /\/api\/sns\/web\//i.test(u);
+    }
+    if (IS_DOUYIN) {
+      return /\/aweme\/|\/feed|\/detail|\/post|\/mix|\/search|\/jingxuan|\/tab\/|\/module\/|\/video|\/item|\/webcast|\/recommend|\/channel/i.test(u);
+    }
+    return true;
+  }
+
   // Passive fetch hook
   if (typeof window.fetch === 'function') {
     const origFetch = window.fetch;
@@ -1906,10 +1924,12 @@
         const reqUrl = typeof rawInput === 'string'
           ? rawInput
           : (rawInput && (rawInput.url || rawInput.href)) || '';
+        if (reqUrl && !shouldPrecheckNetworkUrl(reqUrl)) return promise;
         promise.then(function (response) {
           try {
             if (!response || !response.ok) return;
             const effectiveUrl = reqUrl || response.url || '';
+            if (!shouldPrecheckNetworkUrl(effectiveUrl)) return;
             const ct = response.headers ? (response.headers.get('content-type') || '') : '';
             if (ct && !ct.toLowerCase().includes('json') && !ct.toLowerCase().includes('text/plain')) return;
             const clone = response.clone();
@@ -1947,6 +1967,7 @@
           try {
             if (xhr.status < 200 || xhr.status >= 300) return;
             const reqUrl = xhrUrlMap.get(xhr) || xhr.responseURL || '';
+            if (!shouldPrecheckNetworkUrl(reqUrl)) return;
             const ct = xhr.getResponseHeader('content-type') || '';
             if (xhr.responseType === 'json' && xhr.response && typeof xhr.response === 'object') {
               processJsonPayload(reqUrl, xhr.response);
@@ -2316,8 +2337,19 @@
     });
   }
 
-  function inspectVideoElement(videoEl) {
+  const inspectedVideoMap = new WeakMap();
+  let lastResolvedVideoEl = null;
+
+  function inspectVideoElement(videoEl, force) {
     if (!videoEl || videoEl.tagName !== 'VIDEO') return false;
+
+    if (!force && inspectedVideoMap.has(videoEl)) {
+      if (videoEl !== lastResolvedVideoEl) {
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, inspectedVideoMap.get(videoEl));
+      }
+      return true;
+    }
 
     if (IS_DOUYIN) {
       let awemeObj = findAwemeViaReactFiber(videoEl);
@@ -2337,24 +2369,30 @@
         const shouldEmitMedia = !detailId || !resolvedId || resolvedId === detailId;
         extractFromAweme(target, outMedia, outHints, { bypassDetailGuard: !shouldEmitMedia ? false : true });
         if (outHints.length && shouldEmitMedia) emitMetaHints(outHints);
-        if (outMedia.length && shouldEmitMedia) emitMediaBatch(outMedia, true);
-        stampAndEmitResolved(videoEl, {
+        if (outMedia.length && shouldEmitMedia) emitMediaBatch(outMedia, !!force);
+        const info = {
           awemeId: resolvedId || pickId(target),
           title: pickString(target, TITLE_KEYS),
           author: pickAuthor(target) || (target.authorInfo && pickString(target.authorInfo, AUTHOR_KEYS)) || '',
           cover: pickCover(target),
           duration: normalizeDuration((target.video && target.video.duration) || target.duration)
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       if (resolvedId) {
-        stampAndEmitResolved(videoEl, {
+        const info = {
           awemeId: resolvedId,
           title: '',
           author: '',
           cover: videoEl.poster || '',
           duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       return false;
@@ -2367,30 +2405,36 @@
         const outHints = [];
         extractXhsNote(noteObj, true, outMedia, outHints, '');
         if (outHints.length) emitMetaHints(outHints);
-        if (outMedia.length) emitMediaBatch(outMedia, true);
+        if (outMedia.length) emitMediaBatch(outMedia, !!force);
         const nid = String(unwrapVue(noteObj.noteId || noteObj.note_id || noteObj.id) || '');
         const rawT = String(unwrapVue(noteObj.title) || '').trim();
         const rawD = String(unwrapVue(noteObj.desc) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
         const userObj = unwrapVue(noteObj.user);
-        stampAndEmitResolved(videoEl, {
+        const info = {
           awemeId: nid,
           title: rawT || rawD,
           author: (userObj && String(unwrapVue(userObj.nickname || userObj.nickName || userObj.nick_name) || '')) || '',
           cover: videoEl.poster || '',
           duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       const urlMatch = location.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
       const cardId = findCardLinkId(videoEl, 'xhs') || (urlMatch ? urlMatch[1] : '');
       if (cardId) {
-        stampAndEmitResolved(videoEl, {
+        const info = {
           awemeId: cardId,
           title: '',
           author: '',
           cover: videoEl.poster || '',
           duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       return false;
@@ -2400,24 +2444,30 @@
       const id = getBiliUrlIdentity();
       if (id.urlBvid || id.urlEpId) {
         const awId = id.urlEpId ? ('ep' + id.urlEpId) : (id.urlBvid + '_p' + (id.urlPart || 1));
-        stampAndEmitResolved(videoEl, {
+        const info = {
           awemeId: awId,
           title: getBiliCombinedTitle(),
           author: biliPageMeta.author || '',
           cover: biliPageMeta.cover || videoEl.poster || '',
           duration: biliPageMeta.duration || (Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0)
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       const cardBv = findCardLinkId(videoEl, 'bili');
       if (cardBv) {
-        stampAndEmitResolved(videoEl, {
+        const info = {
           awemeId: cardBv,
           title: '',
           author: '',
           cover: videoEl.poster || '',
           duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
-        });
+        };
+        inspectedVideoMap.set(videoEl, info);
+        lastResolvedVideoEl = videoEl;
+        stampAndEmitResolved(videoEl, info);
         return true;
       }
       return false;
@@ -2430,6 +2480,7 @@
     const sig = (location.pathname || '') + '|' + (location.search || '');
     if (sig === lastRouteSignature) return;
     lastRouteSignature = sig;
+    lastResolvedVideoEl = null;
     emittedUrls.clear();
     emittedMetaKeys.clear();
     if (IS_DOUYIN) {
@@ -2460,17 +2511,18 @@
       runAllStateScans();
     } else if (event.data[INSPECT_VIDEO_FLAG] === true) {
       const vaVid = event.data.vaVid;
+      const force = !!event.data.force;
       if (vaVid && typeof vaVid === 'string' && /^[a-zA-Z0-9_-]+$/.test(vaVid)) {
         const target = document.querySelector('video[data-va-vid="' + vaVid + '"]');
         if (target) {
-          inspectVideoElement(target);
+          inspectVideoElement(target, force);
           return;
         }
       }
       const videos = document.querySelectorAll('video');
       for (let i = 0; i < videos.length; i++) {
         const r = videos[i].getBoundingClientRect();
-        if (r.width >= 100 && r.height >= 80) inspectVideoElement(videos[i]);
+        if (r.width >= 100 && r.height >= 80) inspectVideoElement(videos[i], force);
       }
     }
   });

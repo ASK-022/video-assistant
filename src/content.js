@@ -15,15 +15,27 @@
 
   let currentSettings = Object.assign({}, S.DEFAULT_SETTINGS);
   let tabMediaCache = [];
+  let tabMediaVersion = 0;
+  let videoMatchCache = new WeakMap();
   let mseInfoByBlob = new Map();
   let lastDomReportKeys = new Set();
   let activeHoverVideo = null;
   let activeVideoContext = null;
   let vidSeq = 1;
   let lastReportedActiveKey = '';
+  let lastInspectTs = 0;
   let drawerSearch = '';
   let drawerFilter = 'all'; // 'all' | 'video' | 'image'
   let pillTimer = null;
+  let pillHideTimer = null;
+  const PILL_HIDE_GRACE_MS = 280;
+  let isPointerOnPill = false;
+  let pillLock = null;
+  let pillVisible = false;
+  let lastPillStyle = { display: 'none', top: '', right: '', cls: '', label: '', title: '' };
+  let pillRafId = 0;
+  let pillGeomOnly = true;
+  let mutationDebounceTimer = null;
   let activePillState = null; // null | { text, kind }
   let currentPillMode = 'video'; // 'video' | 'images'
   let drawerOpen = false;
@@ -585,6 +597,18 @@
     if (hostEl && hostEl.parentNode) {
       hostEl.parentNode.removeChild(hostEl);
     }
+    if (pillHideTimer) {
+      clearTimeout(pillHideTimer);
+      pillHideTimer = null;
+    }
+    if (pillRafId) {
+      cancelAnimationFrame(pillRafId);
+      pillRafId = 0;
+    }
+    isPointerOnPill = false;
+    pillLock = null;
+    pillVisible = false;
+    lastPillStyle = { display: 'none', top: '', right: '', cls: '', label: '', title: '' };
     hostEl = null;
     shadowRoot = null;
     pillBtn = null;
@@ -618,29 +642,27 @@
         padding: 0 11px;
         border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.22);
-        background: rgba(15, 23, 42, 0.84);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
+        background: rgba(15, 23, 42, 0.90);
         color: #f8fafc;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
         pointer-events: auto;
-        box-shadow: 0 6px 20px rgba(2, 6, 23, 0.42);
-        transition: transform .15s ease, background .15s ease, border-color .15s ease;
+        box-shadow: 0 4px 16px rgba(2, 6, 23, 0.42);
+        transition: background .15s ease, border-color .15s ease;
         user-select: none;
         white-space: nowrap;
+        contain: layout style paint;
       }
       .pill:hover {
-        background: rgba(6, 182, 212, 0.94);
-        border-color: rgba(255,255,255,0.48);
-        transform: translateY(-1px);
+        background: rgba(6, 182, 212, 0.95);
+        border-color: rgba(255,255,255,0.52);
       }
       .pill.images {
         border-color: rgba(192, 132, 252, 0.55);
       }
       .pill.images:hover {
-        background: rgba(147, 51, 234, 0.94);
+        background: rgba(147, 51, 234, 0.95);
       }
       .pill.recording { background: rgba(225, 29, 72, 0.92); border-color: rgba(255, 200, 210, 0.5); }
       .pill.success { background: rgba(16, 185, 129, 0.92); }
@@ -668,14 +690,13 @@
         border-radius: 999px 0 0 999px;
         border: 1px solid rgba(34, 211, 238, 0.35);
         border-right: none;
-        background: rgba(15, 23, 42, 0.88);
-        backdrop-filter: blur(10px);
+        background: rgba(15, 23, 42, 0.92);
         color: #f1f5f9;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
         pointer-events: auto;
-        box-shadow: -4px 6px 20px rgba(2, 6, 23, 0.38);
+        box-shadow: -4px 6px 18px rgba(2, 6, 23, 0.38);
         user-select: none;
         transition: background .15s ease, padding-right .15s ease;
       }
@@ -703,11 +724,9 @@
         flex-direction: column;
         border-radius: 14px;
         border: 1px solid rgba(148, 163, 184, 0.28);
-        background: rgba(11, 17, 32, 0.96);
-        backdrop-filter: blur(16px);
-        -webkit-backdrop-filter: blur(16px);
+        background: rgba(11, 17, 32, 0.97);
         color: #f1f5f9;
-        box-shadow: 0 22px 48px rgba(2, 6, 23, 0.68);
+        box-shadow: 0 18px 42px rgba(2, 6, 23, 0.68);
         pointer-events: auto;
         overflow: hidden;
       }
@@ -882,6 +901,21 @@
     label.textContent = '下载视频';
     pillBtn.appendChild(dot);
     pillBtn.appendChild(label);
+    const onPillEnter = function () {
+      isPointerOnPill = true;
+      if (pillHideTimer) {
+        clearTimeout(pillHideTimer);
+        pillHideTimer = null;
+      }
+    };
+    const onPillLeave = function () {
+      isPointerOnPill = false;
+      schedulePillUpdate(false);
+    };
+    pillBtn.addEventListener('pointerenter', onPillEnter);
+    pillBtn.addEventListener('mouseenter', onPillEnter);
+    pillBtn.addEventListener('pointerleave', onPillLeave);
+    pillBtn.addEventListener('mouseleave', onPillLeave);
     pillBtn.addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
@@ -903,25 +937,25 @@
       badge.appendChild(bText);
       badge.appendChild(badgeCountEl);
 
-      let dragging = false;
-      let startY = 0;
-      let startTop = 0;
       let moved = false;
       badge.addEventListener('mousedown', function (e) {
-        dragging = true;
-        moved = false;
-        startY = e.clientY;
+        let startY = e.clientY;
         const r = badgeWrap.getBoundingClientRect();
-        startTop = r.top + r.height / 2;
+        let startTop = r.top + r.height / 2;
+        moved = false;
+        const onMove = function (me) {
+          const dy = me.clientY - startY;
+          if (Math.abs(dy) > 4) moved = true;
+          const nextTop = Math.max(48, Math.min(window.innerHeight - 48, startTop + dy));
+          badgeWrap.style.top = nextTop + 'px';
+        };
+        const onUp = function () {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove, { passive: true });
+        window.addEventListener('mouseup', onUp, { once: true });
       });
-      window.addEventListener('mousemove', function (e) {
-        if (!dragging) return;
-        const dy = e.clientY - startY;
-        if (Math.abs(dy) > 4) moved = true;
-        const nextTop = Math.max(48, Math.min(window.innerHeight - 48, startTop + dy));
-        badgeWrap.style.top = nextTop + 'px';
-      });
-      window.addEventListener('mouseup', function () { dragging = false; });
       badge.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
@@ -954,7 +988,10 @@
         scanPerformanceResources();
         setTimeout(function () {
           safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
-            if (res && Array.isArray(res.items)) tabMediaCache = res.items;
+            if (res && Array.isArray(res.items)) {
+              tabMediaCache = res.items;
+              tabMediaVersion++;
+            }
             renderDrawerList();
           });
         }, 260);
@@ -1028,11 +1065,11 @@
       pillTimer = null;
     }
     activePillState = { text: text, kind: kind || '' };
-    updateFloatingPill();
+    updateFloatingPillNow(false);
     if (durationMs) {
       pillTimer = setTimeout(function () {
         activePillState = null;
-        updateFloatingPill();
+        schedulePillUpdate(false);
       }, durationMs);
     }
   }
@@ -1184,6 +1221,22 @@
     return null;
   }
 
+  function getCachedMatchForVideo(video) {
+    if (!video) return null;
+    const awemeId = (video.dataset && video.dataset.vaAwemeId) || '';
+    const cached = videoMatchCache.get(video);
+    if (cached && cached.version === tabMediaVersion && cached.awemeId === awemeId) {
+      return cached.matchedItem;
+    }
+    const matched = findMatchingCachedItemForVideo(video);
+    videoMatchCache.set(video, {
+      version: tabMediaVersion,
+      awemeId: awemeId,
+      matchedItem: matched
+    });
+    return matched;
+  }
+
   function onPillClick() {
     if (mediaRecorder) {
       stopVideoRecording();
@@ -1201,24 +1254,47 @@
       return;
     }
 
-    const video = activeHoverVideo || pickBestVideoElement();
-    const doAttempt = function (allowRetry) {
-      const hint = getActiveVideoHint(video);
-      setPillFeedback(allowRetry ? '匹配片源...' : '正在重新匹配...', '', 5000);
-      safeSendMessage({ action: 'DOWNLOAD_ACTIVE_VIDEO', videoHint: hint }, function (res) {
+    const liveVideo = (activeHoverVideo && activeHoverVideo.isConnected)
+      ? activeHoverVideo
+      : pickBestVideoElement();
+
+    // If the host page unmounted <video> when moving pointer onto the pill, download the locked item directly
+    if ((!liveVideo || !liveVideo.isConnected) && pillLock && pillLock.matchedItem) {
+      setPillFeedback('开始下载...', '', 4000);
+      safeSendMessage({ action: 'DOWNLOAD_ITEM', itemId: pillLock.matchedItem.id }, function (res) {
         if (res && res.ok) {
           setPillFeedback('开始下载', 'success', 2000);
-        } else if (res && res.suggestRecord && allowRetry) {
-          requestVideoInspect(video);
+        } else {
+          setPillFeedback((res && res.message) || '下载失败', 'error', 2400);
+        }
+      });
+      return;
+    }
+
+    const lockedHint = pillLock && pillLock.hint ? pillLock.hint : null;
+    const doAttempt = function (allowRetry) {
+      const baseHint = liveVideo ? getActiveVideoHint(liveVideo) : (lockedHint || getActiveVideoHint(null));
+      if (lockedHint) {
+        if (!baseHint.awemeId && lockedHint.awemeId) baseHint.awemeId = lockedHint.awemeId;
+        if (!baseHint.nearbyTitle && lockedHint.nearbyTitle) baseHint.nearbyTitle = lockedHint.nearbyTitle;
+        if (!baseHint.poster && lockedHint.poster) baseHint.poster = lockedHint.poster;
+        if (!baseHint.duration && lockedHint.duration) baseHint.duration = lockedHint.duration;
+      }
+      setPillFeedback(allowRetry ? '匹配片源...' : '正在重新匹配...', '', 5000);
+      safeSendMessage({ action: 'DOWNLOAD_ACTIVE_VIDEO', videoHint: baseHint }, function (res) {
+        if (res && res.ok) {
+          setPillFeedback('开始下载', 'success', 2000);
+        } else if (res && res.suggestRecord && allowRetry && liveVideo && liveVideo.isConnected) {
+          requestVideoInspect(liveVideo);
           triggerMainRescan();
           scanDomVideos();
           scanPerformanceResources();
           setTimeout(function () {
             doAttempt(false);
           }, 360);
-        } else if (res && res.suggestRecord) {
+        } else if (res && res.suggestRecord && liveVideo && liveVideo.isConnected) {
           setPillFeedback('未抓到直链，启动录制', 'recording', 1800);
-          const rec = startVideoRecording(video);
+          const rec = startVideoRecording(liveVideo);
           if (!rec.ok) {
             setPillFeedback(rec.message || '录制失败', 'error', 2600);
           }
@@ -1228,56 +1304,132 @@
       });
     };
 
-    if (video && !(video.dataset && video.dataset.vaAwemeId)) {
-      requestVideoInspect(video);
+    if (liveVideo && liveVideo.isConnected && !(liveVideo.dataset && liveVideo.dataset.vaAwemeId)) {
+      requestVideoInspect(liveVideo);
       setTimeout(function () { doAttempt(true); }, 100);
     } else {
       doAttempt(true);
     }
   }
 
-  function updateFloatingPill() {
-    if (!ensureFloatingUi() || !pillBtn) return;
-    const video = pickBestVideoElement();
-    const label = pillBtn.querySelector('.label');
-    pillBtn.classList.remove('recording', 'success', 'error', 'images');
+  function applyPillVisual(display, top, right, cls, labelText, titleText) {
+    if (!pillBtn) return;
+    if (lastPillStyle.cls !== cls) {
+      pillBtn.className = cls;
+      lastPillStyle.cls = cls;
+    }
+    if (display !== 'none') {
+      if (top && lastPillStyle.top !== top) {
+        pillBtn.style.top = top;
+        lastPillStyle.top = top;
+      }
+      if (right && lastPillStyle.right !== right) {
+        pillBtn.style.right = right;
+        lastPillStyle.right = right;
+      }
+      if (lastPillStyle.label !== labelText) {
+        const label = pillBtn.querySelector('.label');
+        if (label) label.textContent = labelText;
+        lastPillStyle.label = labelText;
+      }
+      if (lastPillStyle.title !== titleText) {
+        pillBtn.title = titleText;
+        lastPillStyle.title = titleText;
+      }
+    }
+    if (lastPillStyle.display !== display) {
+      pillBtn.style.display = display;
+      lastPillStyle.display = display;
+    }
+    pillVisible = display !== 'none';
+  }
 
+  function updateFloatingPillNow(geomOnly) {
+    if (!ensureFloatingUi() || !pillBtn) return;
+
+    // Hover lock: never hide or reposition the pill while pointer is resting on it
+    if (isPointerOnPill && pillLock) {
+      let cls = pillLock.pillClass || 'pill';
+      let labelText = pillLock.labelText || '⬇ 下载视频';
+      if (mediaRecorder) {
+        const elapsed = Math.floor((Date.now() - recordStartTs) / 1000);
+        cls = 'pill recording';
+        labelText = '停止保存 ' + S.formatDuration(elapsed || 1);
+      } else if (activePillState) {
+        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
+        labelText = activePillState.text;
+      }
+      applyPillVisual('inline-flex', pillLock.top, pillLock.right, cls, labelText, pillLock.titleText || '');
+      return;
+    }
+
+    const video = pickBestVideoElement();
     if (video) {
-      currentPillMode = 'video';
       const rect = video.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       if (rect.width < 120 || rect.height < 90 || rect.bottom < 40 || rect.top > vh - 40) {
-        pillBtn.style.display = 'none';
+        if (!isPointerOnPill) {
+          if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
+          pillLock = null;
+          applyPillVisual('none', '', '', 'pill', '', '');
+        }
         return;
       }
 
+      if (pillHideTimer) {
+        clearTimeout(pillHideTimer);
+        pillHideTimer = null;
+      }
+      currentPillMode = 'video';
+      const topPx = Math.round(Math.max(8, Math.min(vh - 42, rect.top + 10))) + 'px';
+      const rightPx = Math.round(Math.max(8, Math.min(vw - 135, vw - rect.right + 10))) + 'px';
+
+      let cls = 'pill';
+      let labelText = '⬇ 下载视频';
+      let titleText = '';
+      let matchedItem = pillLock && pillLock.videoEl === video ? pillLock.matchedItem : null;
+
       if (mediaRecorder) {
         const elapsed = Math.floor((Date.now() - recordStartTs) / 1000);
-        pillBtn.classList.add('recording');
-        label.textContent = '停止保存 ' + S.formatDuration(elapsed || 1);
+        cls = 'pill recording';
+        labelText = '停止保存 ' + S.formatDuration(elapsed || 1);
       } else if (activePillState) {
-        if (activePillState.kind) pillBtn.classList.add(activePillState.kind);
-        label.textContent = activePillState.text;
+        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
+        labelText = activePillState.text;
+      } else if (geomOnly && pillLock && pillLock.videoEl === video && pillLock.mode === 'video') {
+        cls = pillLock.pillClass;
+        labelText = pillLock.labelText;
+        titleText = pillLock.titleText;
       } else {
-        const matchedItem = findMatchingCachedItemForVideo(video);
+        matchedItem = getCachedMatchForVideo(video);
         const src = video.currentSrc || video.src || '';
         const mse = src.startsWith('blob:') ? mseInfoByBlob.get(src) : null;
         if (matchedItem && matchedItem.mediaType === 'dash') {
-          label.textContent = '⬇ 合成下载 MP4';
+          labelText = '⬇ 合成下载 MP4';
         } else if (!matchedItem && !(/^https?:\/\//i.test(src)) && mse && mse.isSplitDash && !tabMediaCache.some(function (it) { return it.source === 'api'; })) {
-          pillBtn.classList.add('recording');
-          label.textContent = '录制保存';
+          cls = 'pill recording';
+          labelText = '录制保存';
         } else {
-          label.textContent = '⬇ 下载视频';
+          labelText = '⬇ 下载视频';
         }
         const tipTitle = (matchedItem && matchedItem.title) || (video.dataset && video.dataset.vaTitle) || '';
-        pillBtn.title = tipTitle ? ('下载：' + tipTitle) : '下载当前视频';
+        titleText = tipTitle ? ('下载：' + tipTitle) : '下载当前视频';
       }
 
-      pillBtn.style.top = Math.max(8, Math.min(vh - 42, rect.top + 10)) + 'px';
-      pillBtn.style.right = Math.max(8, Math.min(vw - 135, vw - rect.right + 10)) + 'px';
-      pillBtn.style.display = 'inline-flex';
+      pillLock = {
+        mode: 'video',
+        videoEl: video,
+        hint: (geomOnly && pillLock && pillLock.videoEl === video && pillLock.hint) ? pillLock.hint : getActiveVideoHint(video),
+        matchedItem: matchedItem,
+        top: topPx,
+        right: rightPx,
+        labelText: labelText,
+        pillClass: cls,
+        titleText: titleText,
+        lastSeenTs: Date.now()
+      };
+      applyPillVisual('inline-flex', topPx, rightPx, cls, labelText, titleText);
       return;
     }
 
@@ -1285,24 +1437,70 @@
     const imgCount = getPostImageCount();
     const viewer = imgCount > 0 ? pickImageViewerElement() : null;
     if (viewer) {
+      if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
       currentPillMode = 'images';
       const rect = viewer.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
+      const topPx = Math.round(Math.max(12, Math.min(vh - 46, rect.top + 12))) + 'px';
+      const rightPx = Math.round(Math.max(12, Math.min(vw - 150, vw - rect.right + 12))) + 'px';
+      let cls = 'pill images';
+      let labelText = '⬇ 下载原图 (' + imgCount + '张)';
       if (activePillState) {
-        if (activePillState.kind) pillBtn.classList.add(activePillState.kind);
-        label.textContent = activePillState.text;
-      } else {
-        pillBtn.classList.add('images');
-        label.textContent = '⬇ 下载原图 (' + imgCount + '张)';
+        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
+        labelText = activePillState.text;
       }
-      pillBtn.style.top = Math.max(12, Math.min(vh - 46, rect.top + 12)) + 'px';
-      pillBtn.style.right = Math.max(12, Math.min(vw - 150, vw - rect.right + 12)) + 'px';
-      pillBtn.style.display = 'inline-flex';
+      pillLock = {
+        mode: 'images',
+        videoEl: null,
+        hint: null,
+        matchedItem: null,
+        top: topPx,
+        right: rightPx,
+        labelText: labelText,
+        pillClass: cls,
+        titleText: labelText,
+        lastSeenTs: Date.now()
+      };
+      applyPillVisual('inline-flex', topPx, rightPx, cls, labelText, labelText);
       return;
     }
 
-    pillBtn.style.display = 'none';
+    // Hide grace timer prevents unmount/remount flicker when pointer transitions from preview card to pill
+    if (pillVisible && !geomOnly && pillLock && pillLock.mode === 'video') {
+      if (!pillHideTimer) {
+        pillHideTimer = setTimeout(function () {
+          pillHideTimer = null;
+          if (!isPointerOnPill && !pickBestVideoElement()) {
+            pillLock = null;
+            applyPillVisual('none', '', '', 'pill', '', '');
+          }
+        }, PILL_HIDE_GRACE_MS);
+      }
+      return;
+    }
+
+    if (!isPointerOnPill) {
+      if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
+      pillLock = null;
+      applyPillVisual('none', '', '', 'pill', '', '');
+    }
+  }
+
+  function schedulePillUpdate(geomOnly) {
+    if (geomOnly && !pillVisible && !activeHoverVideo) return;
+    if (!geomOnly) pillGeomOnly = false;
+    if (pillRafId) return;
+    pillRafId = requestAnimationFrame(function () {
+      const g = pillGeomOnly;
+      pillRafId = 0;
+      pillGeomOnly = true;
+      updateFloatingPillNow(g);
+    });
+  }
+
+  function updateFloatingPill() {
+    schedulePillUpdate(false);
   }
 
   function buildDrawerItemRow(item, isPinned) {
@@ -1466,7 +1664,10 @@
     if (drawerOpen) {
       requestVideoInspect(activeHoverVideo || pickBestVideoElement());
       safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
-        if (res && Array.isArray(res.items)) tabMediaCache = res.items;
+        if (res && Array.isArray(res.items)) {
+          tabMediaCache = res.items;
+          tabMediaVersion++;
+        }
         renderDrawerList();
       });
       drawerEl.classList.add('open');
@@ -1492,6 +1693,7 @@
     safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
       if (res && Array.isArray(res.items)) {
         tabMediaCache = res.items;
+        tabMediaVersion++;
         updateEdgeBadge();
         updateFloatingPill();
       }
@@ -1500,35 +1702,35 @@
 
   document.addEventListener('mouseover', function (e) {
     if (!e.target) return;
+    if (hostEl && (e.target === hostEl || hostEl.contains(e.target))) return;
+    let v = null;
     if (e.target.tagName === 'VIDEO') {
-      activeHoverVideo = e.target;
-      requestVideoInspect(e.target);
-      updateFloatingPill();
-      return;
-    }
-    if (typeof e.target.closest === 'function') {
+      v = e.target;
+    } else if (typeof e.target.closest === 'function') {
       const inner = e.target.closest('[class*="player"],[class*="video"],[class*="Video"],[role="dialog"]');
-      if (inner) {
-        const v = inner.querySelector('video');
-        if (v) {
-          activeHoverVideo = v;
-          requestVideoInspect(v);
-          updateFloatingPill();
-        }
-      }
+      if (inner) v = inner.querySelector('video');
     }
+    if (!v) return;
+    const now = Date.now();
+    const needsInspect = v !== activeHoverVideo || (!(v.dataset && v.dataset.vaAwemeId) && now - lastInspectTs > 1200);
+    if (!needsInspect) return;
+    activeHoverVideo = v;
+    lastInspectTs = now;
+    requestVideoInspect(v);
+    schedulePillUpdate(false);
   }, { passive: true });
 
   document.addEventListener('play', function (e) {
     if (e.target && e.target.tagName === 'VIDEO') {
       activeHoverVideo = e.target;
+      lastInspectTs = Date.now();
       requestVideoInspect(e.target);
-      updateFloatingPill();
+      schedulePillUpdate(false);
     }
   }, true);
 
-  window.addEventListener('scroll', updateFloatingPill, { passive: true, capture: true });
-  window.addEventListener('resize', updateFloatingPill, { passive: true });
+  window.addEventListener('scroll', function () { schedulePillUpdate(true); }, { passive: true, capture: true });
+  window.addEventListener('resize', function () { schedulePillUpdate(true); }, { passive: true });
 
   chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     if (!msg || !msg.action) return;
@@ -1573,8 +1775,9 @@
     if (msg.action === 'TAB_MEDIA_UPDATED') {
       if (Array.isArray(msg.items)) {
         tabMediaCache = msg.items;
+        tabMediaVersion++;
         updateEdgeBadge();
-        updateFloatingPill();
+        schedulePillUpdate(false);
       }
       sendResponse({ ok: true });
       return false;
@@ -1620,8 +1823,36 @@
     scanDomImages();
     scanPerformanceResources();
 
-    const observer = new MutationObserver(function () {
-      updateFloatingPill();
+    const observer = new MutationObserver(function (mutations) {
+      let relevant = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (hostEl && (m.target === hostEl || hostEl.contains(m.target))) continue;
+        const added = m.addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (n && n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'IMG' || n.childElementCount > 0)) {
+            relevant = true;
+            break;
+          }
+        }
+        if (relevant) break;
+        const removed = m.removedNodes;
+        for (let j = 0; j < removed.length; j++) {
+          const n = removed[j];
+          if (n && n.nodeType === 1 && (n.tagName === 'VIDEO' || n.childElementCount > 0)) {
+            relevant = true;
+            break;
+          }
+        }
+        if (relevant) break;
+      }
+      if (!relevant) return;
+      if (mutationDebounceTimer) return;
+      mutationDebounceTimer = setTimeout(function () {
+        mutationDebounceTimer = null;
+        schedulePillUpdate(false);
+      }, 180);
     });
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true });
@@ -1629,11 +1860,19 @@
 
     setInterval(function () {
       if (document.hidden) return;
-      scanDomVideos();
-      scanDomImages();
-      scanPerformanceResources();
-      updateFloatingPill();
-    }, 1500);
+      const host = (location.hostname || '').toLowerCase();
+      const isMajor = S.isDouyinHost(host) || S.isBiliHost(host) || S.isXhsHost(host);
+      const hasVideo = document.getElementsByTagName('video').length > 0;
+      const activeNeedsMeta = activeHoverVideo && activeHoverVideo.isConnected && !(activeHoverVideo.dataset && activeHoverVideo.dataset.vaAwemeId);
+      if (!isMajor || tabMediaCache.length === 0 || activeNeedsMeta) {
+        scanDomVideos();
+        scanDomImages();
+        scanPerformanceResources();
+      }
+      if (hasVideo || pillVisible) {
+        schedulePillUpdate(false);
+      }
+    }, 5000);
   }
 
   if (document.readyState === 'loading') {

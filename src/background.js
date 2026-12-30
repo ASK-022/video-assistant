@@ -46,6 +46,8 @@ let tabOriginMap = {}; // tabId -> origin string
 let tabRouteKeyMap = {}; // tabId -> detail-page route key (dy/xhs/bili)
 let tabSplitCandidates = {}; // tabId -> recent split DASH track candidates
 let tabActiveVideo = {}; // tabId -> { awemeId, title, author, cover, duration, ts }
+let tabUrlMap = {}; // tabId -> { url, title }
+let cachedSettings = null;
 
 function getTabRouteKey(url) {
   const parsed = S.safeParseUrl(url);
@@ -126,13 +128,15 @@ function schedulePersist() {
         tabOriginMap: tabOriginMap
       });
     } catch (_) {}
-  }, 300);
+  }, 1500);
 }
 
 function getSettings() {
+  if (cachedSettings) return Promise.resolve(cachedSettings);
   return new Promise(function (resolve) {
     chrome.storage.local.get(['settings'], function (data) {
-      resolve(Object.assign({}, S.DEFAULT_SETTINGS, (data && data.settings) || {}));
+      cachedSettings = Object.assign({}, S.DEFAULT_SETTINGS, (data && data.settings) || {});
+      resolve(cachedSettings);
     });
   });
 }
@@ -143,6 +147,7 @@ function saveSettings(partial) {
     if (typeof next.minVideoSizeKB === 'string') {
       next.minVideoSizeKB = Math.max(0, parseInt(next.minVideoSizeKB, 10) || 100);
     }
+    cachedSettings = next;
     return new Promise(function (resolve) {
       chrome.storage.local.set({ settings: next }, function () {
         chrome.tabs.query({}, function (tabs) {
@@ -252,6 +257,7 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabRouteKeyMap[tabId];
   delete tabSplitCandidates[tabId];
   delete tabActiveVideo[tabId];
+  delete tabUrlMap[tabId];
   schedulePersist();
 });
 
@@ -261,7 +267,14 @@ chrome.tabs.onActivated.addListener(function (activeInfo) {
   });
 });
 
-chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
+chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+  if (changeInfo.url || changeInfo.title) {
+    const prev = tabUrlMap[tabId] || { url: '', title: '' };
+    tabUrlMap[tabId] = {
+      url: changeInfo.url || (tab && tab.url) || prev.url,
+      title: changeInfo.title || (tab && tab.title) || prev.title
+    };
+  }
   if (!changeInfo.url) return;
   const parsed = S.safeParseUrl(changeInfo.url);
   if (!parsed) return;
@@ -514,6 +527,7 @@ function getHeaderValue(headers, targetName) {
 chrome.webRequest.onBeforeSendHeaders.addListener(
   function (details) {
     if (!details || details.tabId < 0) return;
+    if (!details.url || S.isLikelyImageOrStaticUrl(details.url)) return;
     pruneReqCache();
     reqHeadersCache.set(details.requestId, {
       referer: getHeaderValue(details.requestHeaders, 'referer'),
@@ -523,7 +537,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
       ts: Date.now()
     });
   },
-  { urls: ['http://*/*', 'https://*/*'] },
+  { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] },
   ['requestHeaders', 'extraHeaders']
 );
 
@@ -553,11 +567,18 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     if (!looksM3u8 && !looksAudio && !looksVideoCt && !looksOctetVideo) return;
 
+    // Fast skip using cached tab URL & settings before touching chrome.tabs.get()
+    const cachedTab = tabUrlMap[details.tabId];
+    if (cachedTab && cachedTab.url && cachedSettings && !S.isSupportedPageUrl(cachedTab.url) && !cachedSettings.universalSniff) {
+      return;
+    }
+
     Promise.all([ensureHydrated(), getSettings()]).then(function (arr) {
       const settings = arr[1];
-      chrome.tabs.get(details.tabId, function (tab) {
-        if (chrome.runtime.lastError || !tab) return;
+      const handleTab = function (tab) {
+        if (!tab) return;
         const tabUrl = tab.url || '';
+        tabUrlMap[details.tabId] = { url: tabUrl, title: tab.title || '' };
         const isSupported = S.isSupportedPageUrl(tabUrl);
         if (!isSupported && !settings.universalSniff) return;
 
@@ -715,10 +736,19 @@ chrome.webRequest.onHeadersReceived.addListener(
           }
           notifyTabMediaUpdated(details.tabId);
         }
-      });
+      };
+
+      if (cachedTab && cachedTab.url) {
+        handleTab(cachedTab);
+      } else {
+        chrome.tabs.get(details.tabId, function (tab) {
+          if (chrome.runtime.lastError || !tab) return;
+          handleTab(tab);
+        });
+      }
     });
   },
-  { urls: ['http://*/*', 'https://*/*'] },
+  { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] },
   ['responseHeaders', 'extraHeaders']
 );
 
