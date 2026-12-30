@@ -45,6 +45,7 @@
         "*://*.b23.tv/*"
       ],
       "js": [
+        "src/shared.js",
         "src/injected.js"
       ],
       "world": "MAIN",
@@ -75,6 +76,7 @@
         "*://*.xingtu.cn/*"
       ],
       "js": [
+        "src/shared.js",
         "src/injected.js"
       ],
       "world": "MAIN",

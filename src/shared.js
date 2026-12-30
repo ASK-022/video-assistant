@@ -162,6 +162,234 @@
     );
   }
 
+  // ---- Page identity ----
+  function getPlatform(hostname) {
+    if (isDouyinHost(hostname)) return 'douyin';
+    if (isXhsHost(hostname)) return 'xhs';
+    if (isBiliHost(hostname)) return 'bili';
+    return '';
+  }
+
+  // Detail-page key such as dy:<id>, xhs:<id>, bili:<BV>_p<part>, bili:ep<id>; '' on feeds and lists
+  function getRouteKey(url) {
+    const parsed = safeParseUrl(url);
+    if (!parsed) return '';
+    const platform = getPlatform(parsed.hostname);
+    if (platform === 'douyin') {
+      const m = parsed.pathname.match(/\/(?:video|note)\/(\d{10,})/);
+      if (m) return 'dy:' + m[1];
+      const mid = parsed.searchParams.get('modal_id') || '';
+      if (/^\d{10,}$/.test(mid)) return 'dy:' + mid;
+    } else if (platform === 'xhs') {
+      const m = parsed.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+      if (m) return 'xhs:' + m[1];
+    } else if (platform === 'bili') {
+      const bv = parsed.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+      if (bv) {
+        const p = parseInt(parsed.searchParams.get('p') || '1', 10);
+        return 'bili:' + bv[1] + '_p' + (p > 0 ? p : 1);
+      }
+      const ep = parsed.pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+      if (ep) return 'bili:ep' + ep[1];
+    }
+    return '';
+  }
+
+  function getRouteEntityId(routeKey) {
+    if (!routeKey) return '';
+    const idx = routeKey.indexOf(':');
+    return idx >= 0 ? routeKey.slice(idx + 1) : '';
+  }
+
+  const CARD_LINK_RULES = {
+    douyin: { selector: 'a[href*="/video/"], a[href*="/note/"]', re: /\/(?:video|note)\/(\d{10,})/ },
+    xhs: { selector: 'a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]', re: /\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/ },
+    bili: { selector: 'a[href*="/video/BV"]', re: /\/video\/(BV[a-zA-Z0-9]+)/i }
+  };
+
+  // Id of the card that contains this <video>, read from its links
+  function findCardLinkId(videoEl, platform) {
+    const rule = CARD_LINK_RULES[platform];
+    if (!rule) return '';
+    let el = videoEl;
+    for (let depth = 0; el && el !== document.body && depth < 10; depth++) {
+      try {
+        if (el.querySelectorAll('video').length >= 2) break;
+        if (platform === 'douyin' && el.getAttribute) {
+          const attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid');
+          if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
+        }
+        const ids = new Set();
+        el.querySelectorAll(rule.selector).forEach(function (link) {
+          const m = (link.getAttribute('href') || '').match(rule.re);
+          if (m) ids.add(m[1]);
+        });
+        if (ids.size >= 3) break;
+        if (ids.size === 1) return Array.from(ids)[0];
+      } catch (_) {}
+      el = el.parentElement;
+    }
+    return '';
+  }
+
+  // ---- Titles ----
+  const SITE_SEGMENT_RE = /\s*[-_–|]\s*(?:(?:抖音|抖店|罗盘|巨量)(?:网页版|电商|罗盘|商家|后台|百应|千川|星图|引擎|纵横)*|电商罗盘|小红书|哔哩哔哩|bilibili)\s*$/i;
+
+  // 'A-B测试 - 抖音' -> 'A-B测试'. Only whole trailing site-name segments are removed
+  function stripSiteSuffix(raw) {
+    let t = typeof raw === 'string' ? raw.trim() : '';
+    while (SITE_SEGMENT_RE.test(t)) t = t.replace(SITE_SEGMENT_RE, '').trim();
+    return t;
+  }
+
+  // Removes Bilibili's page-title tail, but keeps words like 电影/番剧 that belong to the title
+  function cleanBiliTitle(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const t = raw.trim();
+    if (t.includes('干杯~') || t.includes('(゜-゜)')) return '';
+    const cleaned = stripSiteSuffix(t.replace(/\s*[-_]\s*(?:番剧|国创|电影|电视剧|纪录片|综艺)\s*[-_].*(?:哔哩哔哩|bilibili)\s*$/i, ''));
+    return /^(?:哔哩哔哩|bilibili)$/i.test(cleaned) ? '' : cleaned;
+  }
+
+  function isPlayerUiLabel(text) {
+    return /^(?:播放|暂停|重播|下载)?(?:视频)?$/.test(String(text || '').trim());
+  }
+
+  function normalizeTitleForMatch(s) {
+    if (!s || typeof s !== 'string') return '';
+    return s
+      .toLowerCase()
+      .replace(/#[^\s#]+/g, '')
+      .replace(/[\s\p{P}\p{S}_]+/gu, '');
+  }
+
+  // Same title, or one is a shortened form of the other. Different episodes never match
+  function titlesMatch(a, b) {
+    const na = normalizeTitleForMatch(a);
+    const nb = normalizeTitleForMatch(b);
+    if (na.length < 6 || nb.length < 6) return false;
+    if (na === nb) return true;
+    const short = na.length < nb.length ? na : nb;
+    const long = short === na ? nb : na;
+    const at = long.indexOf(short);
+    if (at < 0) return false;
+    const before = long.slice(0, at);
+    const after = long.slice(at + short.length);
+    if (/\d$/.test(short) && /^\d/.test(after)) return false;
+    if (/^\d/.test(short) && /\d$/.test(before)) return false;
+    const episodeRe = /第?[0-9一二三四五六七八九十百]+[集话期章回部季]|(?:ep|p)\d+|^\d+$/;
+    return !episodeRe.test(before) && !episodeRe.test(after);
+  }
+
+  // ---- Matching a playing video to a captured item ----
+  function isVideoItem(it) {
+    return !!it && (it.mediaType === 'dash' || it.mediaType === 'video' || it.mediaType === 'm3u8');
+  }
+
+  function itemHasId(item, id) {
+    if (!item || !item.awemeId || !id) return false;
+    const itemId = String(item.awemeId);
+    return itemId === String(id) || itemId.startsWith(String(id) + '_');
+  }
+
+  function qualityRank(item) {
+    const w = Number(item.width) || 0;
+    const h = Number(item.height) || 0;
+    if (w && h) return Math.min(w, h);
+    const q = String(item.quality || '');
+    if (/8K/i.test(q)) return 4320;
+    if (/4K/i.test(q)) return 2160;
+    const m = q.match(/(\d{3,4})P/i);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
+  function pickPreferredVideo(candidates, settings) {
+    if (!candidates || !candidates.length) return null;
+    const api = candidates.filter(function (it) { return it.source === 'api'; });
+    const pool = api.length ? api : candidates;
+    if (!settings || settings.preferH264 !== false) {
+      return pool.find(function (it) { return it.codec === 'H.264'; }) || pool[0];
+    }
+    // H.264 preference off: best resolution first, then the newer codec
+    return pool.reduce(function (best, it) {
+      const diff = qualityRank(it) - qualityRank(best);
+      if (diff !== 0) return diff > 0 ? it : best;
+      return best.codec === 'H.264' && it.codec && it.codec !== 'H.264' ? it : best;
+    });
+  }
+
+  // The one place that decides which captured item belongs to a <video>.
+  // Returns { item, direct, stop }: direct = play its own http src, stop = do not guess any further
+  function findVideoForHint(items, rawHint, settings) {
+    const hint = rawHint || {};
+    const videos = (items || []).filter(isVideoItem);
+    const page = safeParseUrl(hint.pageUrl || '');
+    const platform = page ? getPlatform(page.hostname) : '';
+    const hit = function (item) { return { item: item, direct: false, stop: false }; };
+
+    const ids = [hint.awemeId, hint.currentNoteId].filter(Boolean);
+    for (let i = 0; i < ids.length; i++) {
+      const matched = videos.filter(function (it) { return itemHasId(it, ids[i]); });
+      if (matched.length) return hit(pickPreferredVideo(matched, settings));
+    }
+    if (hint.currentNoteId && (platform === 'bili' || platform === 'douyin')) {
+      return { item: null, direct: false, stop: true };
+    }
+
+    if (hint.currentSrc && /^https?:\/\//i.test(hint.currentSrc)) {
+      const key = normalizeMediaDedupKey(hint.currentSrc);
+      const exact = videos.find(function (it) { return normalizeMediaDedupKey(it.url) === key; });
+      return exact ? hit(exact) : { item: null, direct: true, stop: false };
+    }
+
+    // The id is known but was not captured: items carrying another id are other videos
+    const idKnown = !!platform && ids.length > 0;
+    const pool = idKnown ? videos.filter(function (it) { return !it.awemeId; }) : videos;
+
+    if (hint.nearbyTitle) {
+      const matched = pool.filter(function (it) { return titlesMatch(it.title || it.hintTitle || '', hint.nearbyTitle); });
+      if (matched.length) return hit(pickPreferredVideo(matched, settings));
+    }
+    if (hint.poster) {
+      const poster = hint.poster.split('?')[0];
+      const byPoster = pool.find(function (it) { return it.cover && it.cover.split('?')[0] === poster; });
+      if (byPoster) return hit(byPoster);
+    }
+    if (hint.duration && hint.duration > 3) {
+      const byDuration = pool.filter(function (it) { return it.duration > 0 && Math.abs(it.duration - hint.duration) <= 1.5; });
+      if (byDuration.length === 1) return hit(byDuration[0]);
+    }
+    return { item: null, direct: false, stop: idKnown };
+  }
+
+  // Images of the post being viewed. On Douyin/XHS, returns [] when several posts were captured
+  // and none of postIds says which one is meant
+  function selectPostImages(items, postIds) {
+    const images = (items || []).filter(function (it) { return it && it.mediaType === 'image'; });
+    const post = images.filter(function (it) { return !it.isCover; });
+    let chosen = post.length ? post : images;
+    const scoped = chosen.some(function (it) { return it.platform === 'douyin' || it.platform === 'xhs'; });
+    if (scoped) {
+      const current = (postIds || []).filter(Boolean).find(function (id) {
+        return chosen.some(function (it) { return itemHasId(it, id); });
+      });
+      if (current) {
+        chosen = chosen.filter(function (it) { return itemHasId(it, current); });
+      } else if (new Set(chosen.map(function (it) { return String(it.awemeId || ''); })).size > 1) {
+        return [];
+      }
+    }
+    return chosen.slice().sort(function (a, b) {
+      return (a.imageIndex != null ? a.imageIndex : 999) - (b.imageIndex != null ? b.imageIndex : 999);
+    });
+  }
+
+  // 0 is valid and means "no minimum"
+  function parseMinSizeKB(value) {
+    const n = parseInt(value, 10);
+    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_SETTINGS.minVideoSizeKB;
+  }
+
   // Original-image URL helpers (Xiaohongshu & Bilibili)
   function stripBiliImageResize(url) {
     if (!url || typeof url !== 'string') return '';
@@ -327,12 +555,7 @@
 
     let rawTitle = (item && item.title) ? String(item.title).trim() : '';
     const isBili = item && item.platform === 'bilibili';
-    if (isBili && rawTitle) {
-      rawTitle = rawTitle.replace(/[\s_-]*(?:哔哩哔哩|bilibili|番剧|国创|电影).*$/i, '').trim();
-      if (/^(?:哔哩哔哩|bilibili)/i.test(rawTitle) || rawTitle.includes('干杯~') || rawTitle.includes('(゜-゜)')) {
-        rawTitle = '';
-      }
-    }
+    if (isBili) rawTitle = cleanBiliTitle(rawTitle);
     const rawAuthor = (item && item.author) ? String(item.author).trim() : '';
     const rawId = item && item.awemeId ? String(item.awemeId) : '';
     const idTail = rawId
@@ -456,6 +679,19 @@
     isVideoExtUrl,
     isTsSegmentUrl,
     isAudioHintUrl,
+    getPlatform,
+    getRouteKey,
+    getRouteEntityId,
+    findCardLinkId,
+    stripSiteSuffix,
+    cleanBiliTitle,
+    isPlayerUiLabel,
+    titlesMatch,
+    itemHasId,
+    pickPreferredVideo,
+    findVideoForHint,
+    selectPostImages,
+    parseMinSizeKB,
     stripBiliImageResize,
     extractXhsImageKey,
     buildXhsOriginalImageUrls,
