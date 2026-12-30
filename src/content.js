@@ -11,6 +11,7 @@
   const READY_FLAG = '__dyCompassDlBridgeReady';
   const RESCAN_FLAG = '__dyCompassDlRescan';
   const INSPECT_VIDEO_FLAG = '__dyCompassDlInspectVideo';
+  const RESET_FLAG = '__dyCompassDlReset';
   const IS_TOP_FRAME = window === window.top;
 
   const liveVideos = document.getElementsByTagName('video');
@@ -18,8 +19,11 @@
   let tabMediaCache = [];
   let tabMediaVersion = 0;
   let videoMatchCache = new WeakMap();
-  let videoHintCache = new WeakMap();
   let mseInfoByBlob = new Map();
+  const HINT_CACHE_MS = 1500;
+  const DRAWER_RENDER_INTERVAL_MS = 300;
+  const videoHintCache = new WeakMap();
+  let drawerRenderTimer = null;
   let lastDomReportKeys = new Set();
   let activeHoverVideo = null;
   let activeVideoContext = null;
@@ -28,6 +32,7 @@
   let lastInspectTs = 0;
   let lastHoverCheckTs = 0;
   let lastObservedVideoCount = 0;
+  let lastInspectSrc = '';
   let drawerSearch = '';
   let drawerFilter = 'all'; // 'all' | 'video' | 'image'
   let pillTimer = null;
@@ -94,6 +99,7 @@
       const curVid = curBest && curBest.dataset ? curBest.dataset.vaVid : '';
       if (!activeVideoContext || !p.vaVid || p.vaVid === curVid) {
         activeVideoContext = {
+          vaVid: p.vaVid || '',
           awemeId: p.awemeId || '',
           currentNoteId: extractCurrentNoteId(),
           title: p.title || '',
@@ -107,7 +113,7 @@
           safeSendMessage({ action: 'SET_ACTIVE_VIDEO', activeVideo: activeVideoContext });
         }
         updateFloatingPill();
-        if (drawerOpen) renderDrawerList();
+        if (drawerOpen) scheduleDrawerRender();
       }
     }
   });
@@ -132,56 +138,7 @@
   }
 
   function extractCardAwemeIdFromDom(video) {
-    if (!video) return '';
-    const host = (location.hostname || '').toLowerCase();
-    let el = video;
-    let depth = 0;
-    while (el && el !== document.body && depth < 10) {
-      try {
-        if (el.querySelectorAll('video').length >= 2) break;
-        if (S.isDouyinHost(host)) {
-          const attrId = el.getAttribute && (el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid'));
-          if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
-          const links = el.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/(?:video|note)\/(\d{10,})/);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
-        } else if (S.isXhsHost(host)) {
-          const links = el.querySelectorAll('a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
-        } else if (S.isBiliHost(host)) {
-          const links = el.querySelectorAll('a[href*="/video/BV"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
-        }
-      } catch (_) {}
-      el = el.parentElement;
-      depth++;
-    }
-    return '';
-  }
-
-  function normalizeTitleForMatch(s) {
-    if (!s || typeof s !== 'string') return '';
-    return s
-      .toLowerCase()
-      .replace(/#[^\s#]+/g, '')
-      .replace(/[\s\p{P}\p{S}_]+/gu, '');
+    return video ? S.findCardLinkId(video, S.getPlatform(location.hostname)) : '';
   }
 
   function signalBridgeReady() {
@@ -234,7 +191,7 @@
         const txt = cleanText(el.textContent);
         if (txt && txt.length >= 2) return txt;
       }
-      return cleanText(document.title.replace(/[-_–|].*(抖音|罗盘|抖店|巨量|小红书|哔哩哔哩).*$/, ''));
+      return cleanText(S.stripSiteSuffix(document.title));
     }
 
     let el = video.parentElement;
@@ -258,13 +215,13 @@
       const found = el.querySelector(NEARBY_TITLE_SELECTOR);
       if (found) {
         const txt = cleanText(found.textContent);
-        if (txt && txt.length >= 2 && txt.length <= 120 && !/^视频|播放|暂停|下载$/.test(txt)) {
+        if (txt && txt.length >= 2 && txt.length <= 120 && !S.isPlayerUiLabel(txt)) {
           return txt;
         }
       }
       el = el.parentElement;
     }
-    return cleanText(document.title.replace(/[-_–|].*(抖音|罗盘|抖店|巨量|小红书|哔哩哔哩).*$/, ''));
+    return cleanText(S.stripSiteSuffix(document.title));
   }
 
   function getVideoDirectSrc(video) {
@@ -455,10 +412,17 @@
     return null;
   }
 
+  function getPostImages() {
+    return S.selectPostImages(tabMediaCache, [extractCurrentNoteId(), activeVideoContext && activeVideoContext.awemeId]);
+  }
+
   function getPostImageCount() {
-    const imgs = tabMediaCache.filter(function (it) { return it.mediaType === 'image'; });
-    const nonCover = imgs.filter(function (it) { return !it.isCover; });
-    return nonCover.length || imgs.length;
+    return getPostImages().length;
+  }
+
+  function downloadPostImages(cb) {
+    const ids = getPostImages().map(function (it) { return it.id; });
+    safeSendMessage({ action: 'DOWNLOAD_ALL_IMAGES', itemIds: ids }, cb);
   }
 
   // Built-in fallback stream recorder
@@ -1086,23 +1050,7 @@
   }
 
   function extractCurrentNoteId() {
-    const p = location.pathname || '';
-    const xhs = p.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
-    if (xhs) return xhs[1];
-    const dy = p.match(/\/video\/(\d{10,})/);
-    if (dy) return dy[1];
-    const bili = p.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-    if (bili) {
-      let part = 1;
-      try {
-        const pv = parseInt(new URLSearchParams(location.search).get('p') || '1', 10);
-        if (Number.isFinite(pv) && pv > 0) part = pv;
-      } catch (_) {}
-      return bili[1] + '_p' + part;
-    }
-    const ep = p.match(/\/bangumi\/play\/ep(\d+)/i);
-    if (ep) return 'ep' + ep[1];
-    return '';
+    return S.getRouteEntityId(S.getRouteKey(location.href));
   }
 
   function scanPerformanceResources() {
@@ -1164,20 +1112,13 @@
 
   function getActiveVideoHint(video) {
     const src = video ? (video.currentSrc || video.src || '') : '';
-    const dsAwemeId = video && video.dataset ? (video.dataset.vaAwemeId || '') : '';
-    const dsTitle = video && video.dataset ? (video.dataset.vaTitle || '') : '';
-    const href = location.href;
-    if (video) {
-      const cached = videoHintCache.get(video);
-      if (cached && cached.awemeId === dsAwemeId && cached.vaTitle === dsTitle && cached.src === src && cached.href === href) {
-        return cached.hint;
-      }
-    }
     const mse = src && src.startsWith('blob:') ? mseInfoByBlob.get(src) : null;
-    const domAwemeId = video ? (dsAwemeId || extractCardAwemeIdFromDom(video)) : '';
-    const ctxAwemeId = activeVideoContext && activeVideoContext.awemeId ? activeVideoContext.awemeId : '';
-    const hint = {
-      awemeId: domAwemeId || ctxAwemeId || '',
+    const domAwemeId = video ? ((video.dataset && video.dataset.vaAwemeId) || extractCardAwemeIdFromDom(video)) : '';
+    // Only trust the resolved context when it describes this very <video>
+    const ctx = activeVideoContext && (!video || !activeVideoContext.vaVid ||
+      activeVideoContext.vaVid === (video.dataset && video.dataset.vaVid)) ? activeVideoContext : null;
+    return {
+      awemeId: domAwemeId || (ctx && ctx.awemeId) || '',
       currentNoteId: extractCurrentNoteId(),
       currentSrc: src && /^https?:\/\//i.test(src) ? src : '',
       isBlob: !!(src && src.startsWith('blob:')),
@@ -1186,68 +1127,37 @@
       duration: video && Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration * 10) / 10 : 0,
       width: video ? (video.videoWidth || 0) : 0,
       height: video ? (video.videoHeight || 0) : 0,
-      nearbyTitle: findNearbyTitle(video) || (activeVideoContext && activeVideoContext.title) || '',
-      pageUrl: href
+      nearbyTitle: findNearbyTitle(video) || (ctx && ctx.title) || '',
+      pageUrl: location.href
     };
-    if (video) {
-      videoHintCache.set(video, { awemeId: dsAwemeId, vaTitle: dsTitle, src: src, href: href, hint: hint });
-    }
+  }
+
+  // getActiveVideoHint() walks many ancestors; reuse its result for passive UI refreshes.
+  // Clicks still call getActiveVideoHint() directly so downloads always use fresh data.
+  function getActiveVideoHintCached(video) {
+    if (!video) return getActiveVideoHint(video);
+    const key = [
+      video.currentSrc || video.src || '',
+      (video.dataset && video.dataset.vaAwemeId) || '',
+      (activeVideoContext && activeVideoContext.awemeId) || '',
+      location.href
+    ].join('|');
+    const now = Date.now();
+    const cached = videoHintCache.get(video);
+    if (cached && cached.key === key && now - cached.ts < HINT_CACHE_MS) return cached.hint;
+    const hint = getActiveVideoHint(video);
+    videoHintCache.set(video, { key: key, ts: now, hint: hint });
     return hint;
   }
 
   function findMatchingCachedItemForVideo(video) {
     if (!tabMediaCache.length) return null;
-    const videos = tabMediaCache.filter(function (it) {
-      return it.mediaType === 'dash' || it.mediaType === 'video' || it.mediaType === 'm3u8';
-    });
-    if (!videos.length) return null;
-    const hint = getActiveVideoHint(video);
-
-    if (hint.awemeId) {
-      const aid = String(hint.awemeId);
-      const matched = videos.filter(function (it) {
-        return it.awemeId && (String(it.awemeId) === aid || String(it.awemeId).startsWith(aid + '_'));
-      });
-      if (matched.length) return matched.find(function (it) { return it.source === 'api'; }) || matched[0];
-    }
-    if (hint.currentNoteId) {
-      const cid = String(hint.currentNoteId);
-      const matched = videos.filter(function (it) {
-        return it.awemeId && (String(it.awemeId) === cid || String(it.awemeId).startsWith(cid + '_'));
-      });
-      if (matched.length) return matched.find(function (it) { return it.source === 'api'; }) || matched[0];
-    }
-    if (hint.currentSrc) {
-      const key = S.normalizeMediaDedupKey(hint.currentSrc);
-      const exact = videos.find(function (it) { return S.normalizeMediaDedupKey(it.url) === key; });
-      if (exact) return exact;
-    }
-    if (hint.nearbyTitle) {
-      const normHint = normalizeTitleForMatch(hint.nearbyTitle);
-      if (normHint.length >= 6) {
-        const matched = videos.filter(function (it) {
-          const normItem = normalizeTitleForMatch(it.title || it.hintTitle || '');
-          if (normItem.length < 6) return false;
-          return (
-            normItem.includes(normHint) ||
-            normHint.includes(normItem) ||
-            normItem.slice(0, 10) === normHint.slice(0, 10)
-          );
-        });
-        if (matched.length) return matched.find(function (it) { return it.source === 'api'; }) || matched[0];
-      }
-    }
-    if (hint.poster) {
-      const pb = hint.poster.split('?')[0];
-      const byPoster = videos.find(function (it) { return it.cover && it.cover.split('?')[0] === pb; });
-      if (byPoster) return byPoster;
-    }
-    return null;
+    return S.findVideoForHint(tabMediaCache, getActiveVideoHintCached(video), currentSettings).item;
   }
 
   function getCachedMatchForVideo(video) {
     if (!video) return null;
-    const awemeId = (video.dataset && video.dataset.vaAwemeId) || '';
+    const awemeId = [(video.dataset && video.dataset.vaAwemeId) || '', video.currentSrc || video.src || '', location.href].join('|');
     const cached = videoMatchCache.get(video);
     if (cached && cached.version === tabMediaVersion && cached.awemeId === awemeId) {
       return cached.matchedItem;
@@ -1268,7 +1178,7 @@
     }
     if (currentPillMode === 'images') {
       setPillFeedback('加入原图队列...', '', 4000);
-      safeSendMessage({ action: 'DOWNLOAD_ALL_IMAGES' }, function (res) {
+      downloadPostImages(function (res) {
         if (res && res.ok) {
           setPillFeedback('已加入 ' + res.queued + ' 张原图', 'success', 2400);
         } else {
@@ -1278,9 +1188,11 @@
       return;
     }
 
-    const liveVideo = (activeHoverVideo && activeHoverVideo.isConnected)
+    // Download the video the button is attached to, not whichever one was hovered or started last
+    const shownVideo = pillLock && pillLock.videoEl && pillLock.videoEl.isConnected ? pillLock.videoEl : null;
+    const liveVideo = shownVideo || ((activeHoverVideo && activeHoverVideo.isConnected)
       ? activeHoverVideo
-      : pickBestVideoElement();
+      : pickBestVideoElement());
 
     // If the host page unmounted <video> when moving pointer onto the pill, download the locked item directly
     if ((!liveVideo || !liveVideo.isConnected) && pillLock && pillLock.matchedItem) {
@@ -1328,7 +1240,8 @@
       });
     };
 
-    if (liveVideo && liveVideo.isConnected && !(liveVideo.dataset && liveVideo.dataset.vaAwemeId)) {
+    // Always re-check the id first: sites reuse one <video> element for the next video
+    if (liveVideo && liveVideo.isConnected) {
       requestVideoInspect(liveVideo);
       setTimeout(function () { doAttempt(true); }, 100);
     } else {
@@ -1463,7 +1376,7 @@
       pillLock = {
         mode: 'video',
         videoEl: video,
-        hint: (geomOnly && pillLock && pillLock.videoEl === video && pillLock.hint) ? pillLock.hint : getActiveVideoHint(video),
+        hint: (geomOnly && pillLock && pillLock.videoEl === video && pillLock.hint) ? pillLock.hint : getActiveVideoHintCached(video),
         matchedItem: matchedItem,
         top: topPx,
         right: rightPx,
@@ -1554,6 +1467,8 @@
     thumb.className = 'd-thumb';
     if (item.cover && /^https?:\/\//i.test(item.cover)) {
       const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
       img.src = item.cover;
       img.alt = '';
       img.referrerPolicy = 'no-referrer';
@@ -1613,6 +1528,14 @@
     return row;
   }
 
+  function scheduleDrawerRender() {
+    if (drawerRenderTimer) return;
+    drawerRenderTimer = setTimeout(function () {
+      drawerRenderTimer = null;
+      if (drawerOpen) renderDrawerList();
+    }, DRAWER_RENDER_INTERVAL_MS);
+  }
+
   function renderDrawerList() {
     if (!drawerListEl) return;
     drawerListEl.textContent = '';
@@ -1648,7 +1571,7 @@
       batchImgBtn.textContent = '⬇ 一键下载全部原图 (' + imgCount + '张)';
       batchImgBtn.addEventListener('click', function () {
         batchImgBtn.textContent = '正在加入队列...';
-        safeSendMessage({ action: 'DOWNLOAD_ALL_IMAGES' }, function (res) {
+        downloadPostImages(function (res) {
           batchImgBtn.textContent = res && res.ok ? ('✓ 已加入 ' + res.queued + ' 张原图') : '重试下载原图';
           setTimeout(function () { batchImgBtn.textContent = '⬇ 一键下载全部原图 (' + imgCount + '张)'; }, 2000);
         });
@@ -1698,7 +1621,7 @@
         drawerEl.classList.remove('open');
       }
     }
-    if (drawerOpen) renderDrawerList();
+    if (drawerOpen) scheduleDrawerRender();
   }
 
   function toggleDrawer() {
@@ -1767,10 +1690,12 @@
     lastHoverCheckTs = now;
     const v = findVideoNearTarget(e.target);
     if (!v) return;
-    const needsInspect = v !== activeHoverVideo || (!(v.dataset && v.dataset.vaAwemeId) && now - lastInspectTs > 1200);
+    const src = v.currentSrc || v.src || '';
+    const needsInspect = v !== activeHoverVideo || src !== lastInspectSrc || (!(v.dataset && v.dataset.vaAwemeId) && now - lastInspectTs > 1200);
     if (!needsInspect) return;
     activeHoverVideo = v;
     lastInspectTs = now;
+    lastInspectSrc = src;
     requestVideoInspect(v);
     schedulePillUpdate(false);
   }, { passive: true });
@@ -1779,6 +1704,7 @@
     if (e.target && e.target.tagName === 'VIDEO') {
       activeHoverVideo = e.target;
       lastInspectTs = Date.now();
+      lastInspectSrc = e.target.currentSrc || e.target.src || '';
       requestVideoInspect(e.target);
       schedulePillUpdate(false);
     }
@@ -1826,6 +1752,12 @@
     if (msg.action === 'STOP_VIDEO_RECORD') {
       sendResponse(stopVideoRecording());
       return true;
+    }
+    if (msg.action === 'MEDIA_LIST_CLEARED') {
+      lastDomReportKeys.clear();
+      try { window.postMessage({ [RESET_FLAG]: true }, '*'); } catch (_) {}
+      sendResponse({ ok: true });
+      return false;
     }
     if (msg.action === 'TAB_MEDIA_UPDATED') {
       if (Array.isArray(msg.items)) {

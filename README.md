@@ -47,7 +47,7 @@ Chrome / Edge（Manifest V3，111+）多平台视频与图文原图下载浏览�
 ├── manifest.json       # Manifest V3 配置
 ├── icons/              # 扩展图标（16 / 48 / 128）
 ├── src/
-│   ├── shared.js       # 域名识别、原图链转换、文件名规则与公共工具
+│   ├── shared.js       # 公共规则：平台与作品 ID 识别、视频匹配、标题清理、原图链、文件名
 │   ├── mp4muxer.js     # 纯 JS ISO-BMFF 双轨 fMP4 无损重封装引擎
 │   ├── injected.js     # MAIN 世界 React Fiber / Vue 3 / 接口 / SSR 状态拦截
 │   ├── content.js      # 页面桥接、悬浮下载按钮、快速抽屉与录屏兜底
@@ -57,8 +57,15 @@ Chrome / Edge（Manifest V3，111+）多平台视频与图文原图下载浏览�
 │   ├── popup.html      # 弹窗界面结构
 │   ├── popup.css       # 弹窗深色主题样式
 │   └── popup.js        # 弹窗交互逻辑与设置管理
+├── tests/              # 自动测试（无需安装依赖）
 ├── README.md
 └── 使用说明.md
+```
+
+运行测试（Node.js 20+）：
+
+```bash
+node --test
 ```
 
 ---

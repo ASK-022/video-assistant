@@ -77,35 +77,20 @@
     });
   }
 
-  function normalizeTitleForMatch(s) {
-    if (!s || typeof s !== 'string') return '';
-    return s
-      .toLowerCase()
-      .replace(/#[^\s#]+/g, '')
-      .replace(/[\s\p{P}\p{S}_]+/gu, '');
-  }
 
   function isItemActive(item) {
     const av = state.activeVideo;
     if (!av || !item) return false;
     if (item.mediaType === 'image' || item.mediaType === 'audio') return false;
-    const aid = av.awemeId ? String(av.awemeId) : '';
-    const cid = av.currentNoteId ? String(av.currentNoteId) : '';
-    if (item.awemeId) {
-      const itemId = String(item.awemeId);
-      if (aid && (itemId === aid || itemId.startsWith(aid + '_'))) return true;
-      if (cid && (itemId === cid || itemId.startsWith(cid + '_'))) return true;
-    }
-    if (av.title) {
-      const normAv = normalizeTitleForMatch(av.title);
-      const normItem = normalizeTitleForMatch(item.title || item.hintTitle || '');
-      if (normAv.length >= 6 && normItem.length >= 6) {
-        if (normItem.includes(normAv) || normAv.includes(normItem) || normItem.slice(0, 10) === normAv.slice(0, 10)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    if (S.itemHasId(item, av.awemeId) || S.itemHasId(item, av.currentNoteId)) return true;
+    // Both ids known but different: another video, whatever its title says
+    if (item.awemeId && (av.awemeId || av.currentNoteId)) return false;
+    return S.titlesMatch(av.title, item.title || item.hintTitle || '');
+  }
+
+  function getPostImages() {
+    const av = state.activeVideo || {};
+    return S.selectPostImages(state.items, [S.getRouteEntityId(S.getRouteKey(state.tabUrl)), av.awemeId]);
   }
 
   function getVisibleItems() {
@@ -152,8 +137,7 @@
     const videos = nonAudio.filter(function (it) { return it.mediaType === 'video' || it.mediaType === 'dash'; }).length;
     const m3u8 = nonAudio.filter(function (it) { return it.mediaType === 'm3u8'; }).length;
     const images = nonAudio.filter(function (it) { return it.mediaType === 'image'; });
-    const postImages = images.filter(function (it) { return !it.isCover; });
-    const imgBtnCount = postImages.length || images.length;
+    const imgBtnCount = getPostImages().length;
 
     els.cntAll.textContent = String(nonAudio.length);
     els.cntVideo.textContent = String(videos);
@@ -230,6 +214,8 @@
     thumb.className = 'thumb';
     if (item.cover && /^https?:\/\//i.test(item.cover)) {
       const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
       img.src = item.cover;
       img.alt = '';
       img.referrerPolicy = 'no-referrer';
@@ -309,6 +295,7 @@
     card.appendChild(top);
 
     const prog = state.progressByItemId[item.id];
+    card.dataset.status = (prog && prog.status) || '';
     if (prog && (prog.status === 'downloading' || prog.status === 'error' || prog.status === 'complete')) {
       const pw = document.createElement('div');
       pw.className = 'progress-wrap';
@@ -363,7 +350,39 @@
     return card;
   }
 
+  const RENDER_INTERVAL_MS = 250;
+  let renderTimer = null;
+  const cardById = new Map();
+
+  function scheduleRender() {
+    if (renderTimer) return;
+    renderTimer = setTimeout(render, RENDER_INTERVAL_MS);
+  }
+
+  // Refresh one card in place instead of rebuilding the whole list
+  function refreshCard(itemId) {
+    const oldCard = cardById.get(itemId);
+    const item = oldCard && state.items.find(function (it) { return it.id === itemId; });
+    if (!item) return;
+    const prog = state.progressByItemId[itemId];
+    const fill = oldCard.querySelector('.progress-fill');
+    const text = oldCard.querySelector('.progress-text');
+    if (prog && prog.status === 'downloading' && oldCard.dataset.status === 'downloading' && fill && text) {
+      fill.style.width = (prog.percent || 5) + '%';
+      text.textContent = prog.message || ('下载中 ' + (prog.percent || 0) + '%');
+      return;
+    }
+    const card = renderCard(item);
+    cardById.set(itemId, card);
+    oldCard.replaceWith(card);
+  }
+
   function render() {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    cardById.clear();
     updateHeader();
     updateCounts();
     const visible = getVisibleItems();
@@ -375,9 +394,13 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     visible.forEach(function (item) {
-      els.mediaList.appendChild(renderCard(item));
+      const card = renderCard(item);
+      cardById.set(item.id, card);
+      frag.appendChild(card);
     });
+    els.mediaList.appendChild(frag);
   }
 
   function syncRecordButton() {
@@ -465,7 +488,8 @@
   });
 
   els.btnDownloadAllImages.addEventListener('click', function () {
-    sendMsg({ action: 'DOWNLOAD_ALL_IMAGES', tabId: state.tabId }).then(function (res) {
+    const ids = getPostImages().map(function (it) { return it.id; });
+    sendMsg({ action: 'DOWNLOAD_ALL_IMAGES', tabId: state.tabId, itemIds: ids }).then(function (res) {
       if (res && res.ok) {
         showToast('已加入 ' + res.queued + ' 张原图到下载队列', false);
       } else {
@@ -531,7 +555,7 @@
       floatingButtonEnabled: els.setFloatingEnabled.checked,
       floatingButtonMode: undefined,
       universalSniff: els.setUniversalSniff.checked,
-      minVideoSizeKB: Math.max(0, parseInt(els.setMinSizeKB.value, 10) || 100)
+      minVideoSizeKB: S.parseMinSizeKB(els.setMinSizeKB.value)
     };
     sendMsg({ action: 'SAVE_SETTINGS', settings: nextSettings }).then(function (res) {
       if (res && res.ok) {
@@ -567,13 +591,13 @@
     if (msg.action === 'TAB_MEDIA_UPDATED' && msg.tabId === state.tabId) {
       state.items = Array.isArray(msg.items) ? msg.items : [];
       if (msg.activeVideo !== undefined) state.activeVideo = msg.activeVideo;
-      render();
+      scheduleRender();
     } else if (msg.action === 'ACTIVE_VIDEO_UPDATED' && msg.tabId === state.tabId) {
       state.activeVideo = msg.activeVideo || null;
-      render();
+      scheduleRender();
     } else if (msg.action === 'DOWNLOAD_PROGRESS' && msg.itemId) {
       state.progressByItemId[msg.itemId] = msg;
-      render();
+      refreshCard(msg.itemId);
     } else if (msg.action === 'RECORD_STATE' && msg.state) {
       state.isRecording = !!msg.state.recording;
       state.recordElapsed = msg.state.elapsed || 0;

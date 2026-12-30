@@ -25,13 +25,7 @@
     });
   }
 
-  function parseContentRangeTotal(headerValue) {
-    if (!headerValue) return 0;
-    const m = headerValue.match(/\/(\d+)\s*$/);
-    if (!m) return 0;
-    const n = parseInt(m[1], 10);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  }
+  const parseContentRangeTotal = globalThis.DyCompassShared.parseContentRangeTotal;
 
   function swapExtension(filename, newExt) {
     if (!filename) return 'file' + newExt;
@@ -442,6 +436,25 @@
     return iv;
   }
 
+  // '<length>[@<offset>]'; without an offset the range continues after the previous one
+  function parseByteRange(text, prevEnd) {
+    const m = String(text || '').trim().match(/^(\d+)(?:@(\d+))?/);
+    if (!m) return null;
+    const start = m[2] !== undefined ? parseInt(m[2], 10) : prevEnd;
+    return { start: start, end: start + parseInt(m[1], 10) };
+  }
+
+  async function fetchHlsBytes(url, range) {
+    const r = await fetch(url, {
+      credentials: 'include',
+      headers: range ? { Range: 'bytes=' + range.start + '-' + (range.end - 1) } : {}
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.arrayBuffer();
+    // Servers that ignore Range answer 200 with the whole file
+    return range && r.status !== 206 ? data.slice(range.start, range.end) : data;
+  }
+
   async function parseM3u8Playlist(playlistText, baseUrl, referers, downloadId) {
     const lines = playlistText.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
 
@@ -468,6 +481,9 @@
     let mediaSequence = 0;
     let currentKey = null;
     let mapUrl = null;
+    let mapRange = null;
+    let pendingRange = '';
+    const rangeEnds = new Map(); // url -> end of its previous byte range
     const segments = [];
 
     for (let i = 0; i < lines.length; i++) {
@@ -489,18 +505,28 @@
         }
       } else if (line.startsWith('#EXT-X-MAP:')) {
         const attrs = parseAttrs(line.slice('#EXT-X-MAP:'.length));
-        if (attrs.URI) mapUrl = resolveUrl(attrs.URI, baseUrl);
+        if (attrs.URI) {
+          mapUrl = resolveUrl(attrs.URI, baseUrl);
+          mapRange = attrs.BYTERANGE ? parseByteRange(attrs.BYTERANGE, 0) : null;
+        }
+      } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        pendingRange = line.slice('#EXT-X-BYTERANGE:'.length);
       } else if (!line.startsWith('#')) {
         const seq = mediaSequence + segments.length;
+        const segUrl = resolveUrl(line, baseUrl);
+        const range = pendingRange ? parseByteRange(pendingRange, rangeEnds.get(segUrl) || 0) : null;
+        pendingRange = '';
+        if (range) rangeEnds.set(segUrl, range.end);
         segments.push({
-          url: resolveUrl(line, baseUrl),
+          url: segUrl,
+          range: range,
           seq: seq,
           key: currentKey ? Object.assign({}, currentKey) : null
         });
       }
     }
 
-    return { segments: segments, mapUrl: mapUrl };
+    return { segments: segments, mapUrl: mapUrl, mapRange: mapRange };
   }
 
   async function downloadHls(ctx) {
@@ -528,9 +554,7 @@
     let totalBytes = 0;
 
     if (parsed.mapUrl) {
-      const mr = await fetch(parsed.mapUrl, { credentials: 'include' });
-      if (!mr.ok) throw new Error('初始化分片下载失败');
-      const initBuf = new Uint8Array(await mr.arrayBuffer());
+      const initBuf = new Uint8Array(await fetchHlsBytes(parsed.mapUrl, parsed.mapRange));
       parts.push(initBuf);
       totalBytes += initBuf.byteLength;
     }
@@ -546,9 +570,7 @@
       let lastErr = null;
       for (let attempt = 0; attempt < HLS_MAX_RETRIES; attempt++) {
         try {
-          const r = await fetch(seg.url, { credentials: 'include' });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          let data = await r.arrayBuffer();
+          let data = await fetchHlsBytes(seg.url, seg.range);
           if (seg.key && seg.key.method === 'AES-128') {
             const cryptoKey = await getCryptoKey(seg.key.uri);
             const iv = seg.key.iv || sequenceToIv(seg.seq);
