@@ -118,3 +118,19 @@ test('混合批量队列独立控制视频 2 并发与原图 6 并发', async ()
   assert.equal(vCount, 2);
   assert.equal(iCount, 6);
 });
+
+test('B站首页某卡片未抓到片源时不会错下另一张卡片的视频', async () => {
+  const bg = await loadBackground();
+  const biliHome = 'https://www.bilibili.com/';
+  await bg.send({
+    action: 'REPORT_MEDIA',
+    items: [video(1, { url: 'https://upos.bilivideo.com/v1.m4s', audioUrl: 'https://upos.bilivideo.com/a1.m4s', mediaType: 'dash', platform: 'bilibili', awemeId: 'BV17x411w7KC_q80_H.264', title: '卡片一', pageUrl: biliHome })]
+  }, biliHome);
+  const res = await bg.send({
+    action: 'DOWNLOAD_ACTIVE_VIDEO',
+    videoHint: { awemeId: 'BV1xx411c7mD', isBlob: true, pageUrl: biliHome }
+  }, biliHome);
+  assert.equal(res.ok, false);
+  assert.equal(res.suggestRecord, false);
+  assert.equal(bg.state.downloads.length, 0);
+});

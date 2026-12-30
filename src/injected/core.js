@@ -302,42 +302,47 @@
     if (fresh.length) postToBridge('META_HINT', fresh);
   }
 
+  const CARD_LINK_RULES_MAIN = {
+    douyin: { selector: 'a[href*="/video/"], a[href*="/note/"]', re: /\/(?:video|note)\/(\d{10,})/ },
+    xhs: { selector: 'a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]', re: /\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/ },
+    bili: { selector: 'a[href*="/video/BV"], a[href*="/video/av"]', re: /\/video\/(BV[a-zA-Z0-9]+|av\d+)/i }
+  };
+
   function findCardLinkId(videoEl, hostType) {
+    const rule = CARD_LINK_RULES_MAIN[hostType];
+    if (!rule || !videoEl) return '';
+    if (videoEl.closest) {
+      try {
+        const directAnchor = videoEl.closest(rule.selector);
+        if (directAnchor && directAnchor.getAttribute) {
+          const dm = (directAnchor.getAttribute('href') || '').match(rule.re);
+          if (dm) return dm[1];
+        }
+      } catch (err) {
+        debugLog('core', 'findCardLinkId closest error', err);
+      }
+    }
     let el = videoEl;
     let depth = 0;
     while (el && el !== document.body && depth < 10) {
       try {
-        if (el.querySelectorAll('video').length >= 2) break;
+        if (el.matches && el.matches(rule.selector) && el.getAttribute) {
+          const mm = (el.getAttribute('href') || '').match(rule.re);
+          if (mm) return mm[1];
+        }
+        if (el.querySelectorAll && el.querySelectorAll('video').length >= 2) break;
         if (hostType === 'douyin') {
           const attrId = el.getAttribute && (el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid'));
           if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
-          const links = el.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/(?:video|note)\/(\d{10,})/);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
-        } else if (hostType === 'xhs') {
-          const links = el.querySelectorAll('a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
-        } else if (hostType === 'bili') {
-          const links = el.querySelectorAll('a[href*="/video/BV"]');
-          const ids = new Set();
-          for (let i = 0; i < links.length; i++) {
-            const m = (links[i].getAttribute('href') || '').match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-            if (m) ids.add(m[1]);
-          }
-          if (ids.size >= 3) break;
-          if (ids.size === 1) return Array.from(ids)[0];
         }
+        const links = el.querySelectorAll ? el.querySelectorAll(rule.selector) : [];
+        const ids = new Set();
+        for (let i = 0; i < links.length; i++) {
+          const m = (links[i].getAttribute('href') || '').match(rule.re);
+          if (m) ids.add(m[1]);
+        }
+        if (ids.size >= 3) break;
+        if (ids.size === 1) return Array.from(ids)[0];
       } catch (err) {
         debugLog('core', 'findCardLinkId error', err);
       }
@@ -382,6 +387,7 @@
   function cacheInspectedVideo(videoEl, info) {
     inspectedVideoMap.set(videoEl, {
       sig: videoSignature(videoEl),
+      parentEl: videoEl.parentElement || null,
       ts: Date.now(),
       info: info
     });
@@ -391,9 +397,9 @@
   function inspectVideoElement(videoEl, force) {
     if (!videoEl || videoEl.tagName !== 'VIDEO') return false;
 
-    // Players reuse one <video> across items, so cached matches expire quickly & invalidate on sig change
+    // Players reuse/move one <video> across cards, so invalidate on signature OR parent change
     const entry = inspectedVideoMap.get(videoEl);
-    if (entry && entry.sig !== videoSignature(videoEl)) {
+    if (entry && (entry.sig !== videoSignature(videoEl) || entry.parentEl !== (videoEl.parentElement || null))) {
       inspectedVideoMap.delete(videoEl);
       clearVideoStamp(videoEl);
     } else if (entry && !force && Date.now() - entry.ts < INSPECT_CACHE_MS) {

@@ -81,3 +81,20 @@ test('B站 CDN 节点按速度优先级排序且 formatSpeed 正常格式化', (
   assert.match(S.formatSpeed(10 * 1024 * 1024), /10\.0 MB\/s/);
   assert.equal(S.formatSpeed(0), '');
 });
+
+test('B站 aidToBvid 精确转换且 findCardLinkId 支持 a 包裹 video', () => {
+  assert.equal(S.aidToBvid(170001), 'BV17x411w7KC');
+  assert.equal(S.aidToBvid('2'), 'BV1xx411c7mD');
+  assert.equal(S.aidToBvid(455017605), 'BV1Q541167Qg');
+  const wrappedVideo = {
+    parentElement: null,
+    closest: (sel) => sel.includes('/video/BV') ? { getAttribute: () => '//www.bilibili.com/video/BV17x411w7KC/' } : null
+  };
+  assert.equal(S.findCardLinkId(wrappedVideo, 'bili'), 'BV17x411w7KC');
+});
+
+test('严格平台首页未匹配当前卡片时绝不盲目 fallback 下载其他卡片', () => {
+  const items = [{ id: 'm1', mediaType: 'dash', source: 'api', awemeId: 'BV17x411w7KC', title: '别的视频' }];
+  const res = S.matchVideoItemByHint(items, { awemeId: 'BV1xx411c7mD', pageUrl: 'https://www.bilibili.com/' }, {}, { allowFallback: true });
+  assert.equal(res, null);
+});

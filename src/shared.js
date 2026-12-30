@@ -456,19 +456,71 @@
     return !episodeRe.test(before) && !episodeRe.test(after);
   }
 
+  const BILI_XOR_CODE = BigInt('23442827791579');
+  const BILI_MAX_AID = BigInt(1) << BigInt(51);
+  const BILI_BASE = BigInt(58);
+  const BILI_ALPHABET = 'FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf';
+
+  function aidToBvid(rawAid) {
+    if (rawAid === null || rawAid === undefined) return '';
+    const cleaned = String(rawAid).trim().replace(/^av/i, '');
+    if (!/^\d+$/.test(cleaned)) return '';
+    let n;
+    try {
+      n = BigInt(cleaned);
+    } catch (_) {
+      return '';
+    }
+    if (n <= BigInt(0) || n >= BILI_MAX_AID) return '';
+    const bytes = ['B', 'V', '1', '0', '0', '0', '0', '0', '0', '0', '0', '0'];
+    let idx = bytes.length - 1;
+    let tmp = (n | BILI_MAX_AID) ^ BILI_XOR_CODE;
+    const zero = BigInt(0);
+    while (tmp > zero && idx >= 3) {
+      bytes[idx] = BILI_ALPHABET[Number(tmp % BILI_BASE)];
+      tmp = tmp / BILI_BASE;
+      idx -= 1;
+    }
+    const t1 = bytes[3]; bytes[3] = bytes[9]; bytes[9] = t1;
+    const t2 = bytes[4]; bytes[4] = bytes[7]; bytes[7] = t2;
+    return bytes.join('');
+  }
+
+  function normalizeBiliCardId(raw) {
+    if (!raw) return '';
+    if (/^av\d+$/i.test(raw)) return aidToBvid(raw.slice(2)) || raw;
+    return raw;
+  }
+
   const CARD_LINK_RULES = {
     douyin: { selector: 'a[href*="/video/"], a[href*="/note/"]', re: /\/(?:video|note)\/(\d{10,})/ },
     xhs: { selector: 'a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]', re: /\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/ },
-    bili: { selector: 'a[href*="/video/BV"]', re: /\/video\/(BV[a-zA-Z0-9]+)/i }
+    bili: { selector: 'a[href*="/video/BV"], a[href*="/video/av"]', re: /\/video\/(BV[a-zA-Z0-9]+|av\d+)/i }
   };
 
   function findCardLinkId(videoEl, platform) {
     const rule = CARD_LINK_RULES[platform];
     if (!rule || !videoEl || typeof videoEl.parentElement === 'undefined') return '';
+    // Bilibili home cards wrap <video> directly inside <a href="//www.bilibili.com/video/BV...">
+    if (videoEl.closest) {
+      try {
+        const directAnchor = videoEl.closest(rule.selector);
+        if (directAnchor && directAnchor.getAttribute) {
+          const dm = (directAnchor.getAttribute('href') || '').match(rule.re);
+          if (dm) return platform === 'bili' ? normalizeBiliCardId(dm[1]) : dm[1];
+        }
+      } catch (err) {
+        debugLog('shared', 'findCardLinkId closest error', err);
+      }
+    }
     let el = videoEl;
     const docBody = typeof document !== 'undefined' ? document.body : null;
     for (let depth = 0; el && el !== docBody && depth < 10; depth++) {
       try {
+        if (el.matches && el.matches(rule.selector) && el.getAttribute) {
+          const mm = (el.getAttribute('href') || '').match(rule.re);
+          if (mm) return platform === 'bili' ? normalizeBiliCardId(mm[1]) : mm[1];
+        }
         if (el.querySelectorAll && el.querySelectorAll('video').length >= 2) break;
         if (platform === 'douyin' && el.getAttribute) {
           const attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid');
@@ -478,7 +530,7 @@
         const links = el.querySelectorAll ? el.querySelectorAll(rule.selector) : [];
         for (let i = 0; i < links.length; i++) {
           const m = (links[i].getAttribute('href') || '').match(rule.re);
-          if (m) ids.add(m[1]);
+          if (m) ids.add(platform === 'bili' ? normalizeBiliCardId(m[1]) : m[1]);
         }
         if (ids.size >= 3) break;
         if (ids.size === 1) return Array.from(ids)[0];
@@ -599,6 +651,12 @@
       };
     }
     if (res.stop || !allowFallback) return null;
+    // Never blindly grab another card's video on multi-card feeds of strict platforms
+    const pageParsed = safeParseUrl(hint.pageUrl || '');
+    const pagePlatform = pageParsed ? getPlatform(pageParsed.hostname) : '';
+    if ((pagePlatform === 'bili' || pagePlatform === 'douyin' || pagePlatform === 'xhs') && !hint.currentNoteId) {
+      return null;
+    }
     const videos = (items || []).filter(isVideoItem);
     const dashItems = videos.filter(function (it) { return it.mediaType === 'dash'; });
     if (dashItems.length) return pickPreferredVideo(dashItems, settings);
@@ -1013,6 +1071,7 @@
     isPlayerUiLabel,
     normalizeTitleForMatch,
     titlesMatch,
+    aidToBvid,
     findCardLinkId,
     extractCardEntityIdFromDom,
     itemHasId,

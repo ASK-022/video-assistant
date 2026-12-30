@@ -20,7 +20,7 @@
   let lastPillStyle = { display: 'none', top: '', right: '', cls: '', label: '', title: '' };
   let pillRafId = 0;
   let pillGeomOnly = true;
-  let activePillState = null; // null | { text, kind }
+  let scopedPillState = null; // null | { text, kind, mode, videoEl, itemId, awemeId, src }
   let currentPillMode = 'video'; // 'video' | 'images'
   let drawerOpen = false;
   let shadowRoot = null;
@@ -542,19 +542,115 @@
     return drawerEl;
   }
 
-  function setPillFeedback(text, kind, durationMs) {
+  function formatPillProgressText(prog) {
+    const sp = prog.speed > 0 && S.formatSpeed ? S.formatSpeed(prog.speed) : '';
+    let text = prog.message || ('下载中 ' + (prog.percent || 0) + '%');
+    if (sp && !/\/s/i.test(text)) text += ' · ' + sp;
+    return text;
+  }
+
+  function makePillTarget(video, matchedItem, hint, mode) {
+    const lock = ctx.pillLock || {};
+    const v = video !== undefined ? video : (lock.videoEl || null);
+    const mi = matchedItem !== undefined ? matchedItem : (lock.matchedItem || null);
+    const h = hint !== undefined ? hint : (lock.hint || null);
+    return {
+      mode: mode || currentPillMode || 'video',
+      videoEl: v || null,
+      itemId: (mi && mi.id) || '',
+      awemeId: (h && h.awemeId) || (mi && mi.awemeId) || (v && v.dataset && v.dataset.vaAwemeId) || '',
+      src: v ? (v.currentSrc || v.src || '') : ''
+    };
+  }
+
+  function setPillFeedback(text, kind, durationMs, target) {
     if (pillTimer) {
       clearTimeout(pillTimer);
       pillTimer = null;
     }
-    activePillState = { text: text, kind: kind || '' };
+    const scope = target || makePillTarget();
+    scopedPillState = {
+      text: text,
+      kind: kind || '',
+      mode: scope.mode || 'video',
+      videoEl: scope.videoEl || null,
+      itemId: scope.itemId || '',
+      awemeId: scope.awemeId || '',
+      src: scope.src || ''
+    };
     updateFloatingPillNow(false);
     if (durationMs) {
+      const ref = scopedPillState;
       pillTimer = setTimeout(function () {
-        activePillState = null;
+        if (scopedPillState === ref) scopedPillState = null;
         schedulePillUpdate(false);
       }, durationMs);
     }
+  }
+
+  function doesScopedStateMatchVideo(st, video, matchedItem, hint) {
+    if (!st || st.mode !== 'video') return false;
+    if (st.itemId && matchedItem && matchedItem.id) return st.itemId === matchedItem.id;
+    const curAwemeId = (hint && hint.awemeId) || (video && video.dataset && video.dataset.vaAwemeId) || '';
+    if (st.awemeId && curAwemeId) return st.awemeId === curAwemeId;
+    if (st.videoEl && video === st.videoEl) {
+      if (st.awemeId && !curAwemeId) return false;
+      const curSrc = video ? (video.currentSrc || video.src || '') : '';
+      return !st.src || !curSrc || st.src === curSrc;
+    }
+    return false;
+  }
+
+  function resolvePillStateForVideo(video, matchedItem, hint) {
+    const progressMap = ctx.progressByItemId || {};
+    let itemId = (matchedItem && matchedItem.id) || '';
+    const curAwemeId = (hint && hint.awemeId) || (video && video.dataset && video.dataset.vaAwemeId) || '';
+    const curSrc = video ? (video.currentSrc || video.src || '') : '';
+
+    if ((!itemId || !progressMap[itemId]) && video && ctx.videoDownloadMap) {
+      const rec = ctx.videoDownloadMap.get(video);
+      if (rec && rec.itemId) {
+        const sameId = rec.awemeId && curAwemeId ? rec.awemeId === curAwemeId : (!rec.awemeId || !curAwemeId);
+        const sameSrc = !rec.src || !curSrc || rec.src === curSrc;
+        if (sameId && (rec.awemeId || sameSrc)) itemId = rec.itemId;
+      }
+    }
+
+    if ((!itemId || !progressMap[itemId]) && curAwemeId && Array.isArray(ctx.tabMediaCache)) {
+      const downloadingMatch = ctx.tabMediaCache.find(function (it) {
+        return it && it.id && S.itemHasId(it, curAwemeId) &&
+          progressMap[it.id] && progressMap[it.id].status === 'downloading';
+      });
+      if (downloadingMatch) itemId = downloadingMatch.id;
+    }
+
+    const prog = itemId ? progressMap[itemId] : null;
+    if (prog) {
+      const age = Date.now() - (prog._ts || prog.updatedAt || 0);
+      if (prog.status === 'downloading') {
+        return { cls: 'pill', text: formatPillProgressText(prog), isDownloading: true, prog: prog };
+      }
+      if (prog.status === 'complete' && age < 2400) {
+        return { cls: 'pill success', text: '✓ 已保存', isDownloading: false, prog: prog };
+      }
+      if (prog.status === 'error' && age < 2600) {
+        return { cls: 'pill error', text: '下载失败', isDownloading: false, prog: prog };
+      }
+      if (prog.status === 'cancelled' && age < 1600) {
+        return { cls: 'pill', text: '已取消', isDownloading: false, prog: prog };
+      }
+    }
+
+    if (doesScopedStateMatchVideo(scopedPillState, video, matchedItem, hint)) {
+      return {
+        cls: 'pill' + (scopedPillState.kind ? ' ' + scopedPillState.kind : ''),
+        text: scopedPillState.text,
+        isDownloading: false,
+        prog: null
+      };
+    }
+
+    return null;
   }
 
   function onPillClick() {
@@ -563,10 +659,11 @@
       return;
     }
     if (currentPillMode === 'images') {
-      setPillFeedback('加入原图队列...', '', 4000);
+      const imgTarget = makePillTarget(null, null, null, 'images');
+      setPillFeedback('加入原图队列...', '', 4000, imgTarget);
       ctx.downloadPostImages(function (res) {
-        if (res && res.ok) setPillFeedback('已加入 ' + res.queued + ' 张原图', 'success', 2400);
-        else setPillFeedback((res && res.message) || '未检测到原图', 'error', 2400);
+        if (res && res.ok) setPillFeedback('已加入 ' + res.queued + ' 张原图', 'success', 2400, imgTarget);
+        else setPillFeedback((res && res.message) || '未检测到原图', 'error', 2400, imgTarget);
       });
       return;
     }
@@ -577,16 +674,30 @@
       ? ctx.activeHoverVideo
       : ctx.pickBestVideoElement());
 
-    if ((!liveVideo || !liveVideo.isConnected) && ctx.pillLock && ctx.pillLock.matchedItem) {
-      setPillFeedback('开始下载...', '', 4000);
-      ctx.safeSendMessage({ action: ACTIONS.DOWNLOAD_ITEM, itemId: ctx.pillLock.matchedItem.id }, function (res) {
-        if (res && res.ok) setPillFeedback('开始下载', 'success', 2000);
-        else setPillFeedback((res && res.message) || '下载失败', 'error', 2400);
+    const lockedMatched = ctx.pillLock && ctx.pillLock.matchedItem ? ctx.pillLock.matchedItem : null;
+    const lockedHint = ctx.pillLock && ctx.pillLock.hint ? ctx.pillLock.hint : null;
+    const curMatched = (liveVideo && liveVideo.isConnected) ? (ctx.getCachedMatchForVideo(liveVideo) || lockedMatched) : lockedMatched;
+    const curHint = (liveVideo && liveVideo.isConnected) ? ctx.getActiveVideoHint(liveVideo) : lockedHint;
+    const target = makePillTarget(liveVideo, curMatched, curHint, 'video');
+
+    const activeState = resolvePillStateForVideo(liveVideo, curMatched, curHint);
+    if (activeState && activeState.isDownloading) {
+      return;
+    }
+
+    if ((!liveVideo || !liveVideo.isConnected) && lockedMatched) {
+      setPillFeedback('开始下载...', '', 4000, target);
+      ctx.safeSendMessage({ action: ACTIONS.DOWNLOAD_ITEM, itemId: lockedMatched.id }, function (res) {
+        if (res && res.ok) {
+          target.itemId = res.itemId || lockedMatched.id;
+          setPillFeedback('开始下载', 'success', 2000, target);
+        } else {
+          setPillFeedback((res && res.message) || '下载失败', 'error', 2400, target);
+        }
       });
       return;
     }
 
-    const lockedHint = ctx.pillLock && ctx.pillLock.hint ? ctx.pillLock.hint : null;
     const doAttempt = function (allowRetry) {
       const baseHint = liveVideo ? ctx.getActiveVideoHint(liveVideo) : (lockedHint || ctx.getActiveVideoHint(null));
       if (lockedHint) {
@@ -595,29 +706,39 @@
         if (!baseHint.poster && lockedHint.poster) baseHint.poster = lockedHint.poster;
         if (!baseHint.duration && lockedHint.duration) baseHint.duration = lockedHint.duration;
       }
-      setPillFeedback(allowRetry ? '匹配片源...' : '正在重新匹配...', '', 5000);
+      const attemptTarget = makePillTarget(liveVideo, curMatched, baseHint, 'video');
+      setPillFeedback(allowRetry ? '匹配片源...' : '正在重新匹配...', '', 5000, attemptTarget);
       ctx.safeSendMessage({ action: ACTIONS.DOWNLOAD_ACTIVE_VIDEO, videoHint: baseHint }, function (res) {
         if (res && res.ok) {
-          setPillFeedback('开始下载', 'success', 2000);
-        } else if (res && res.suggestRecord && allowRetry && liveVideo && liveVideo.isConnected) {
-          ctx.requestVideoInspect(liveVideo);
+          const boundItemId = res.itemId || (curMatched && curMatched.id) || '';
+          attemptTarget.itemId = boundItemId;
+          if (liveVideo && boundItemId && ctx.videoDownloadMap) {
+            ctx.videoDownloadMap.set(liveVideo, {
+              itemId: boundItemId,
+              awemeId: baseHint.awemeId || '',
+              src: liveVideo.currentSrc || liveVideo.src || ''
+            });
+          }
+          setPillFeedback('开始下载', 'success', 2000, attemptTarget);
+        } else if (res && (res.suggestRecord || res.retryable) && allowRetry && liveVideo && liveVideo.isConnected) {
+          ctx.requestVideoInspect(liveVideo, true);
           ctx.triggerMainRescan();
           ctx.scanDomVideos();
           ctx.scanPerformanceResources();
           setTimeout(function () { doAttempt(false); }, 360);
         } else if (res && res.suggestRecord && liveVideo && liveVideo.isConnected) {
-          setPillFeedback('未抓到直链，启动录制', 'recording', 1800);
+          setPillFeedback('未抓到直链，启动录制', 'recording', 1800, attemptTarget);
           const rec = ctx.startVideoRecording(liveVideo);
-          if (!rec.ok) setPillFeedback(rec.message || '录制失败', 'error', 2600);
+          if (!rec.ok) setPillFeedback(rec.message || '录制失败', 'error', 2600, attemptTarget);
         } else {
-          setPillFeedback((res && res.message) || '请先播放视频', 'error', 2400);
+          setPillFeedback((res && res.message) || '请先播放视频', 'error', 2400, attemptTarget);
         }
       });
     };
 
-    // Always re-check the id first: sites reuse one <video> element for the next video
+    // Always force re-check the id first: sites reuse one <video> element across cards
     if (liveVideo && liveVideo.isConnected) {
-      ctx.requestVideoInspect(liveVideo);
+      ctx.requestVideoInspect(liveVideo, true);
       setTimeout(function () { doAttempt(true); }, 100);
     } else {
       doAttempt(true);
@@ -666,15 +787,21 @@
         const elapsed = Math.floor((Date.now() - ctx.getRecordStartTs()) / 1000);
         cls = 'pill recording';
         labelText = '停止保存 ' + S.formatDuration(elapsed || 1);
-      } else if (activePillState) {
-        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
-        labelText = activePillState.text;
+      } else if (ctx.pillLock.mode === 'video') {
+        const pState = resolvePillStateForVideo(ctx.pillLock.videoEl, ctx.pillLock.matchedItem, ctx.pillLock.hint);
+        if (pState) {
+          cls = pState.cls;
+          labelText = pState.text;
+        }
+      } else if (scopedPillState && scopedPillState.mode === 'images') {
+        cls = 'pill' + (scopedPillState.kind ? ' ' + scopedPillState.kind : '');
+        labelText = scopedPillState.text;
       }
       applyPillVisual('inline-flex', ctx.pillLock.top, ctx.pillLock.right, cls, labelText, ctx.pillLock.titleText || '');
       return;
     }
 
-    if (geomOnly && ctx.pillLock && ctx.pillLock.mode === 'video' && ctx.pillLock.videoEl && ctx.pillLock.videoEl.isConnected && !ctx.isRecording() && !activePillState) {
+    if (geomOnly && ctx.pillLock && ctx.pillLock.mode === 'video' && ctx.pillLock.videoEl && ctx.pillLock.videoEl.isConnected && !ctx.isRecording() && !scopedPillState) {
       const rect = ctx.pillLock.videoEl.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
@@ -717,21 +844,29 @@
       let cls = 'pill';
       let labelText = '⬇ 下载视频';
       let titleText = '';
+      const hint = (geomOnly && ctx.pillLock && ctx.pillLock.videoEl === video && ctx.pillLock.hint)
+        ? ctx.pillLock.hint
+        : ctx.getActiveVideoHintCached(video);
       let matchedItem = ctx.pillLock && ctx.pillLock.videoEl === video ? ctx.pillLock.matchedItem : null;
+      if (!geomOnly || !matchedItem) {
+        matchedItem = ctx.getCachedMatchForVideo(video);
+      }
 
+      const targetProgState = resolvePillStateForVideo(video, matchedItem, hint);
       if (ctx.isRecording()) {
         const elapsed = Math.floor((Date.now() - ctx.getRecordStartTs()) / 1000);
         cls = 'pill recording';
         labelText = '停止保存 ' + S.formatDuration(elapsed || 1);
-      } else if (activePillState) {
-        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
-        labelText = activePillState.text;
+      } else if (targetProgState) {
+        cls = targetProgState.cls;
+        labelText = targetProgState.text;
+        const tipTitle = (matchedItem && matchedItem.title) || (video.dataset && video.dataset.vaTitle) || '';
+        titleText = tipTitle ? (labelText + ' · ' + tipTitle) : labelText;
       } else if (geomOnly && ctx.pillLock && ctx.pillLock.videoEl === video && ctx.pillLock.mode === 'video') {
         cls = ctx.pillLock.pillClass;
         labelText = ctx.pillLock.labelText;
         titleText = ctx.pillLock.titleText;
       } else {
-        matchedItem = ctx.getCachedMatchForVideo(video);
         const src = video.currentSrc || video.src || '';
         const mse = src.startsWith('blob:') ? ctx.mseInfoByBlob.get(src) : null;
         if (matchedItem && matchedItem.mediaType === 'dash') {
@@ -749,7 +884,7 @@
       ctx.pillLock = {
         mode: 'video',
         videoEl: video,
-        hint: (geomOnly && ctx.pillLock && ctx.pillLock.videoEl === video && ctx.pillLock.hint) ? ctx.pillLock.hint : ctx.getActiveVideoHintCached(video),
+        hint: hint,
         matchedItem: matchedItem,
         top: topPx,
         right: rightPx,
@@ -774,9 +909,9 @@
       const rightPx = Math.round(Math.max(12, Math.min(vw - 150, vw - rect.right + 12))) + 'px';
       let cls = 'pill images';
       let labelText = '⬇ 下载原图 (' + imgCount + '张)';
-      if (activePillState) {
-        cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
-        labelText = activePillState.text;
+      if (scopedPillState && scopedPillState.mode === 'images') {
+        cls = 'pill' + (scopedPillState.kind ? ' ' + scopedPillState.kind : '');
+        labelText = scopedPillState.text;
       }
       ctx.pillLock = {
         mode: 'images',

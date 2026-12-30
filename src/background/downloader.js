@@ -533,7 +533,7 @@ export async function startDownloadForItem(item, tabId, preallocatedId) {
           persistDownloadStateNow();
         }
       );
-      return { ok: true, downloadId: downloadId, filename: filename };
+      return { ok: true, downloadId: downloadId, itemId: item.id, filename: filename };
     }
   }
 
@@ -592,7 +592,7 @@ export async function startDownloadForItem(item, tabId, preallocatedId) {
         }
       }
     );
-    return { ok: true, downloadId: downloadId, filename: filename };
+    return { ok: true, downloadId: downloadId, itemId: item.id, filename: filename };
   } catch (err) {
     cleanupDownloadResources(downloadId);
     broadcastDownloadProgress({

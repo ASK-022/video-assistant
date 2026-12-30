@@ -42,6 +42,118 @@
   let prevBiliTargetAuthor = '';
   let lastBiliPlay = null; // newest accepted playurl response: { routeKey, data, reqUrl }
 
+  const MAX_FEED_META = 200;
+  const biliFeedMetaMap = new Map(); // bvid -> { bvid, aid, cid, title, author, cover, duration }
+  const biliAidToBvidMap = new Map(); // aid str -> bvid
+  const biliCidToBvidMap = new Map(); // cid str -> bvid
+
+  const BILI_XOR_CODE = BigInt('23442827791579');
+  const BILI_MAX_AID = BigInt(1) << BigInt(51);
+  const BILI_BASE = BigInt(58);
+  const BILI_ALPHABET = 'FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf';
+
+  function aidToBvid(rawAid) {
+    if (rawAid === null || rawAid === undefined) return '';
+    const cleaned = String(rawAid).trim().replace(/^av/i, '');
+    if (!/^\d+$/.test(cleaned)) return '';
+    let n;
+    try {
+      n = BigInt(cleaned);
+    } catch (_) {
+      return '';
+    }
+    if (n <= BigInt(0) || n >= BILI_MAX_AID) return '';
+    const bytes = ['B', 'V', '1', '0', '0', '0', '0', '0', '0', '0', '0', '0'];
+    let idx = bytes.length - 1;
+    let tmp = (n | BILI_MAX_AID) ^ BILI_XOR_CODE;
+    const zero = BigInt(0);
+    while (tmp > zero && idx >= 3) {
+      bytes[idx] = BILI_ALPHABET[Number(tmp % BILI_BASE)];
+      tmp = tmp / BILI_BASE;
+      idx -= 1;
+    }
+    const t1 = bytes[3]; bytes[3] = bytes[9]; bytes[9] = t1;
+    const t2 = bytes[4]; bytes[4] = bytes[7]; bytes[7] = t2;
+    return bytes.join('');
+  }
+
+  function decodeBiliHtmlText(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .trim();
+  }
+
+  function parseBiliDurationVal(val) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val);
+    if (typeof val === 'string' && val.trim()) {
+      const s = val.trim();
+      if (/^\d+$/.test(s)) return parseInt(s, 10) || 0;
+      const parts = s.split(':').map(function (p) { return parseInt(p, 10) || 0; });
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    }
+    return 0;
+  }
+
+  function recordBiliFeedMetaItem(it) {
+    if (!it || typeof it !== 'object') return;
+    const rawAid = it.aid || (it.goto === 'av' ? it.id : '') || '';
+    const aidStr = rawAid ? String(rawAid) : '';
+    const bvid = it.bvid ? String(it.bvid) : (aidStr ? aidToBvid(aidStr) : '');
+    if (!bvid) return;
+    const cidStr = it.cid ? String(it.cid) : '';
+    const title = decodeBiliHtmlText(it.title || '');
+    const author = decodeBiliHtmlText((it.owner && it.owner.name) || it.author || '');
+    const cover = it.pic ? stripBiliImageResizeLocal(it.pic) : '';
+    const duration = parseBiliDurationVal(it.duration || it.length);
+
+    if (biliFeedMetaMap.has(bvid)) biliFeedMetaMap.delete(bvid);
+    biliFeedMetaMap.set(bvid, {
+      bvid: bvid,
+      aid: aidStr,
+      cid: cidStr,
+      title: title,
+      author: author,
+      cover: cover,
+      duration: duration
+    });
+    if (aidStr) biliAidToBvidMap.set(aidStr, bvid);
+    if (cidStr) biliCidToBvidMap.set(cidStr, bvid);
+    if (biliFeedMetaMap.size > MAX_FEED_META) {
+      const oldestKey = biliFeedMetaMap.keys().next().value;
+      if (oldestKey !== undefined) {
+        const old = biliFeedMetaMap.get(oldestKey);
+        biliFeedMetaMap.delete(oldestKey);
+        if (old && old.aid && biliAidToBvidMap.get(old.aid) === oldestKey) biliAidToBvidMap.delete(old.aid);
+        if (old && old.cid && biliCidToBvidMap.get(old.cid) === oldestKey) biliCidToBvidMap.delete(old.cid);
+      }
+    }
+  }
+
+  function collectBiliFeedMeta(data) {
+    if (!data || typeof data !== 'object' || !data.data || typeof data.data !== 'object') return;
+    const d = data.data;
+    if (Array.isArray(d.item)) d.item.forEach(recordBiliFeedMetaItem);
+    if (Array.isArray(d.list)) d.list.forEach(recordBiliFeedMetaItem);
+    if (d.list && Array.isArray(d.list.vlist)) d.list.vlist.forEach(recordBiliFeedMetaItem);
+    if (Array.isArray(d.result)) {
+      d.result.forEach(function (entry) {
+        if (!entry || typeof entry !== 'object') return;
+        if (entry.result_type === 'video' && Array.isArray(entry.data)) {
+          entry.data.forEach(recordBiliFeedMetaItem);
+        } else if (entry.bvid || entry.aid) {
+          recordBiliFeedMetaItem(entry);
+        }
+      });
+    }
+  }
+
   const BILI_SITE_SEGMENT_RE = /\s*[-_–|]\s*(?:哔哩哔哩|bilibili)\s*$/i;
 
   function stripBiliImageResizeLocal(url) {
@@ -313,13 +425,20 @@
     }
 
     const isOnDetailPage = !!(pageId.urlBvid || pageId.urlEpId);
-    const title = isOnDetailPage ? getBiliCombinedTitle() : '';
-    const author = isOnDetailPage ? (biliPageMeta.author || '') : '';
-    const cover = isOnDetailPage ? (biliPageMeta.cover || '') : '';
-    const bvid = pageId.urlBvid || reqParams.bvid || (reqParams.aid ? 'aid_' + reqParams.aid : 'bili');
+    const resolvedFeedBvid =
+      pageId.urlBvid ||
+      reqParams.bvid ||
+      (reqParams.aid ? (biliAidToBvidMap.get(reqParams.aid) || aidToBvid(reqParams.aid)) : '') ||
+      (reqParams.cid ? (biliCidToBvidMap.get(String(reqParams.cid)) || '') : '');
+    const feedMeta = !isOnDetailPage && resolvedFeedBvid ? biliFeedMetaMap.get(resolvedFeedBvid) : null;
+
+    const title = isOnDetailPage ? getBiliCombinedTitle() : ((feedMeta && feedMeta.title) || '');
+    const author = isOnDetailPage ? (biliPageMeta.author || '') : ((feedMeta && feedMeta.author) || '');
+    const cover = isOnDetailPage ? (biliPageMeta.cover || '') : ((feedMeta && feedMeta.cover) || '');
+    const bvid = resolvedFeedBvid || (reqParams.cid ? ('cid_' + reqParams.cid) : ('bili_' + Date.now().toString(36)));
     const epId = pageId.urlEpId || reqParams.epId || '';
     const pIdx = pageId.urlPart || 1;
-    const idPrefix = epId ? ('ep' + epId) : (bvid + '_p' + pIdx);
+    const idPrefix = epId ? ('ep' + epId) : (isOnDetailPage ? (bvid + '_p' + pIdx) : bvid);
 
     if (info.dash && typeof info.dash === 'object') {
       const dash = info.dash;
@@ -495,16 +614,19 @@
   core.registerSite({
     id: 'bilibili',
     precheckUrl: function (u) {
-      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season)/i.test(u);
+      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season|web-interface\/(?:wbi\/)?index\/top\/(?:feed\/)?rcmd|web-interface\/popular|web-interface\/(?:wbi\/)?search|space\/(?:wbi\/)?arc\/search)/i.test(u);
     },
     shouldInspectText: function (reqUrl) {
-      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season)/i.test(reqUrl);
+      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season|web-interface\/(?:wbi\/)?index\/top\/(?:feed\/)?rcmd|web-interface\/popular|web-interface\/(?:wbi\/)?search|space\/(?:wbi\/)?arc\/search)/i.test(reqUrl);
     },
     processJson: function (urlStr, data) {
       const outMedia = [];
       const outHints = [];
       if (/\/x\/web-interface\/(?:wbi\/)?view/i.test(urlStr) && data.data) {
         updateBiliMetaFromVideoData(data.data, outMedia, outHints);
+      } else if (/\/(?:x\/web-interface\/(?:wbi\/)?index\/top\/(?:feed\/)?rcmd|x\/web-interface\/popular|x\/web-interface\/(?:wbi\/)?search|x\/space\/(?:wbi\/)?arc\/search)/i.test(urlStr)) {
+        collectBiliFeedMeta(data);
+        return true;
       } else if (/\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/web\/(?:v2\/)?playurl|pugv\/player\/web\/playurl)/i.test(urlStr)) {
         extractBiliPlayInfo(data, outMedia, urlStr);
         const rk = getCurrentBiliRouteKey();
@@ -628,14 +750,16 @@
         core.stampAndEmitResolved(videoEl, info);
         return true;
       }
-      const cardBv = core.findCardLinkId(videoEl, 'bili');
+      const rawCardId = core.findCardLinkId(videoEl, 'bili');
+      const cardBv = /^av\d+$/i.test(rawCardId) ? (aidToBvid(rawCardId.slice(2)) || rawCardId) : rawCardId;
       if (cardBv) {
+        const meta = biliFeedMetaMap.get(cardBv);
         const info = {
           awemeId: cardBv,
-          title: '',
-          author: '',
-          cover: videoEl.poster || '',
-          duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
+          title: (meta && meta.title) || '',
+          author: (meta && meta.author) || '',
+          cover: (meta && meta.cover) || videoEl.poster || '',
+          duration: (meta && meta.duration) || (Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0)
         };
         core.cacheInspectedVideo(videoEl, info);
         core.stampAndEmitResolved(videoEl, info);

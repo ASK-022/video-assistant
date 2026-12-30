@@ -109,3 +109,21 @@ test('小红书清空列表后重扫可从 noteCache 恢复笔记', async () => 
   page.message({ __dyCompassDlRescan: true });
   assert.equal(page.takeMedia().length, 1);
 });
+
+test('B站首页 rcmd 元数据 + playurl?avid 能正确映射 BV 与标题', async () => {
+  const page = loadInjected('https://www.bilibili.com/');
+  await page.api('https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd', {
+    data: {
+      item: [
+        { id: 170001, bvid: 'BV17x411w7KC', title: '<em>APEX</em>高能集锦', owner: { name: 'UP甲' }, pic: 'https://i0.hdslb.com/1.jpg@640w.webp', duration: 75 },
+        { id: 2, bvid: 'BV1xx411c7mD', title: '滑雪游戏实测', owner: { name: 'UP乙' }, pic: 'https://i0.hdslb.com/2.jpg', duration: 99 }
+      ]
+    }
+  });
+  const m1 = await page.api('https://api.bilibili.com/x/player/wbi/playurl?avid=170001&cid=111', {
+    data: { dash: { duration: 75, video: [{ id: 80, codecid: 7, bandwidth: 1000, baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/v1.m4s' }], audio: [{ id: 30280, baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/a1.m4s' }] } }
+  });
+  assert.equal(m1[0].awemeId.startsWith('BV17x411w7KC_'), true);
+  assert.equal(m1[0].title, 'APEX高能集锦');
+  assert.equal(m1[0].author, 'UP甲');
+});

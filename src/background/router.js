@@ -454,17 +454,30 @@ const ACTION_HANDLERS = {
 
   [ACTIONS.DOWNLOAD_ACTIVE_VIDEO]: function (msg, sender, sendResponse) {
     const tid = sender && sender.tab ? sender.tab.id : msg.tabId;
+    const hint = msg.videoHint || {};
     Promise.all([ensureHydrated(), getSettings()]).then(function (arr) {
-      const item = S.matchVideoItemByHint(state.tabMedia[tid] || [], msg.videoHint || {}, arr[1], {
+      const item = S.matchVideoItemByHint(state.tabMedia[tid] || [], hint, arr[1], {
         allowFallback: true,
         allowDirectReturn: true,
         makeDirectId: function () { return makeId('direct'); }
       });
       if (!item) {
+        const pageParsed = S.safeParseUrl(hint.pageUrl || '');
+        const pagePlatform = pageParsed ? S.getPlatform(pageParsed.hostname) : '';
+        if ((pagePlatform === 'bili' || pagePlatform === 'douyin' || pagePlatform === 'xhs') && !hint.currentNoteId && hint.isBlob) {
+          sendResponse({
+            ok: false,
+            suggestRecord: false,
+            retryable: true,
+            message: '该视频片源尚未就绪，请稍候片刻或点进视频页下载'
+          });
+          return;
+        }
         sendResponse({ ok: false, suggestRecord: true, message: '暂未抓到直链，建议直接录制' });
         return;
       }
-      startDownloadForItem(item, tid).then(sendResponse);
+      const targetItem = (!item.title && hint.nearbyTitle) ? Object.assign({}, item, { title: hint.nearbyTitle }) : item;
+      startDownloadForItem(targetItem, tid).then(sendResponse);
     });
     return true;
   },

@@ -43,6 +43,7 @@
     tabMediaCache: [],
     tabMediaVersion: 0,
     progressByItemId: {},
+    videoDownloadMap: new WeakMap(),
     activeHoverVideo: null,
     activeVideoContext: null,
     hostEl: null,
@@ -113,10 +114,10 @@
     }
   }
 
-  function requestVideoInspect(video) {
+  function requestVideoInspect(video, force) {
     try {
       const vaVid = video ? ensureVideoId(video) : '';
-      window.postMessage({ [INSPECT_VIDEO_FLAG]: true, vaVid: vaVid }, '*');
+      window.postMessage({ [INSPECT_VIDEO_FLAG]: true, vaVid: vaVid, force: !!force }, '*');
     } catch (err) {
       S.debugLog('content', 'requestVideoInspect failed', err);
     }
@@ -458,7 +459,9 @@
   function getActiveVideoHint(video) {
     const src = video ? (video.currentSrc || video.src || '') : '';
     const mse = src && src.startsWith('blob:') ? mseInfoByBlob.get(src) : null;
-    const domAwemeId = video ? ((video.dataset && video.dataset.vaAwemeId) || S.extractCardEntityIdFromDom(video, location.hostname)) : '';
+    // Prefer live card DOM link ID over dataset so reused <video> elements never keep a stale ID
+    const domLinkId = video ? S.extractCardEntityIdFromDom(video, location.hostname) : '';
+    const domAwemeId = domLinkId || (video && video.dataset ? video.dataset.vaAwemeId : '') || '';
     // Only trust activeVideoContext when it describes this very <video>
     const av = ctx.activeVideoContext && (!video || !ctx.activeVideoContext.vaVid ||
       ctx.activeVideoContext.vaVid === (video.dataset && video.dataset.vaVid)) ? ctx.activeVideoContext : null;
@@ -487,9 +490,11 @@
     ].join('|');
     const now = Date.now();
     const cached = videoHintCache.get(video);
-    if (cached && cached.key === key && now - cached.ts < HINT_CACHE_MS) return cached.hint;
+    if (cached && cached.key === key && cached.parentEl === (video.parentElement || null) && now - cached.ts < HINT_CACHE_MS) {
+      return cached.hint;
+    }
     const hint = getActiveVideoHint(video);
-    videoHintCache.set(video, { key: key, ts: now, hint: hint });
+    videoHintCache.set(video, { key: key, parentEl: video.parentElement || null, ts: now, hint: hint });
     return hint;
   }
 
@@ -502,13 +507,14 @@
     if (!video) return null;
     const awemeId = [(video.dataset && video.dataset.vaAwemeId) || '', video.currentSrc || video.src || '', location.href].join('|');
     const cached = videoMatchCache.get(video);
-    if (cached && cached.version === ctx.tabMediaVersion && cached.awemeId === awemeId) {
+    if (cached && cached.version === ctx.tabMediaVersion && cached.awemeId === awemeId && cached.parentEl === (video.parentElement || null)) {
       return cached.matchedItem;
     }
     const matched = findMatchingCachedItemForVideo(video);
     videoMatchCache.set(video, {
       version: ctx.tabMediaVersion,
       awemeId: awemeId,
+      parentEl: video.parentElement || null,
       matchedItem: matched
     });
     return matched;
@@ -691,19 +697,13 @@
     }
     if (msg.action === ACTIONS.DOWNLOAD_PROGRESS) {
       if (msg.itemId) {
-        ctx.progressByItemId[msg.itemId] = msg;
+        ctx.progressByItemId[msg.itemId] = Object.assign({}, msg, { _ts: Date.now() });
         ctx.updateDrawerItemProgress(msg);
       }
-      if (msg.status === 'downloading') {
-        const sp = msg.speed > 0 && S.formatSpeed ? S.formatSpeed(msg.speed) : '';
-        const pillText = msg.message || ('下载中 ' + (msg.percent || 0) + '%' + (sp ? ' · ' + sp : ''));
-        ctx.setPillFeedback(pillText, '', 4000);
-      } else if (msg.status === 'complete') {
-        ctx.setPillFeedback('✓ 已保存', 'success', 2400);
-      } else if (msg.status === 'cancelled') {
-        ctx.setPillFeedback('已取消', '', 1600);
-      } else if (msg.status === 'error') {
-        ctx.setPillFeedback('下载失败', 'error', 2600);
+      // Re-evaluate floating pill strictly for the video currently under it (never leak progress across cards)
+      ctx.schedulePillUpdate(false);
+      if (msg.status === 'complete' || msg.status === 'error' || msg.status === 'cancelled') {
+        setTimeout(function () { ctx.schedulePillUpdate(false); }, 2600);
       }
       sendResponse({ ok: true });
       return false;
