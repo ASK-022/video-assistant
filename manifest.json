@@ -3,7 +3,7 @@
   "minimum_chrome_version": "111",
   "name": "视频助手",
   "short_name": "视频助手",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "支持抖音、抖音电商罗盘/抖店/百应/千川/星图、小红书（无水印视频/原图图集/实况图）及 B站（多清晰度无损合成 MP4/原图动态与封面）一键下载。",
   "icons": {
     "16": "icons/icon16.png",

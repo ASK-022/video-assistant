@@ -223,7 +223,8 @@
   function applyCardProgress(entry, prog) {
     if (!entry) return;
     const item = entry.item;
-    if (prog && (prog.status === 'downloading' || prog.status === 'error' || prog.status === 'complete')) {
+    const status = prog && prog.status;
+    if (status === 'downloading' || status === 'error' || status === 'complete' || status === 'cancelled') {
       if (!entry.progressWrap) {
         const pw = document.createElement('div');
         pw.className = 'progress-wrap';
@@ -241,13 +242,29 @@
         entry.progressFill = fill;
         entry.progressText = pt;
       }
-      entry.progressFill.className = 'progress-fill' + (prog.status === 'error' ? ' error' : '');
-      entry.progressFill.style.width = (prog.status === 'complete' ? 100 : (prog.percent || 5)) + '%';
-      entry.progressText.className = 'progress-text' + (prog.status === 'error' ? ' error' : '');
-      entry.progressText.textContent = prog.message || (prog.status === 'complete' ? '已保存' : ('下载中 ' + (prog.percent || 0) + '%'));
+      entry.progressFill.className = 'progress-fill' +
+        (status === 'error' ? ' error' : (status === 'cancelled' ? ' cancelled' : ''));
+      entry.progressFill.style.width = (status === 'complete' ? 100 : (status === 'cancelled' ? 0 : (prog.percent || 5))) + '%';
+      entry.progressText.className = 'progress-text' +
+        (status === 'error' ? ' error' : (status === 'cancelled' ? ' cancelled' : ''));
+      let text = prog.message || (
+        status === 'complete' ? '已保存' :
+          (status === 'cancelled' ? '已取消' : ('下载中 ' + (prog.percent || 0) + '%'))
+      );
+      if (status === 'downloading' && prog.speed > 0 && !/\/s/i.test(text)) {
+        const sp = S.formatSpeed(prog.speed);
+        if (sp) text += ' · ' + sp;
+      }
+      entry.progressText.textContent = text;
     }
-    entry.btnDl.className = 'btn-dl' + (prog && prog.status === 'complete' ? ' done' : '');
+    const isDownloading = status === 'downloading';
+    entry.btnDl.disabled = isDownloading;
+    entry.btnDl.className = 'btn-dl' + (status === 'complete' ? ' done' : '');
     entry.btnDl.textContent = getDownloadBtnLabel(item, prog);
+    if (entry.btnCancel) {
+      entry.btnCancel.hidden = !isDownloading;
+      entry.btnCancel.dataset.downloadId = (prog && prog.downloadId) || '';
+    }
   }
 
   function renderCard(item) {
@@ -347,17 +364,35 @@
       });
     });
 
+    const btnCancel = document.createElement('button');
+    btnCancel.type = 'button';
+    btnCancel.className = 'btn-cancel';
+    btnCancel.textContent = '取消';
+    btnCancel.hidden = true;
+    btnCancel.addEventListener('click', function () {
+      const dlId = btnCancel.dataset.downloadId || '';
+      sendMsg({ action: ACTIONS.CANCEL_DOWNLOAD, downloadId: dlId, itemId: item.id, tabId: state.tabId });
+    });
+
     const btnDl = document.createElement('button');
     btnDl.type = 'button';
     btnDl.className = 'btn-dl';
     btnDl.textContent = getDownloadBtnLabel(item, state.progressByItemId[item.id]);
     btnDl.addEventListener('click', function () {
+      if (btnDl.disabled) return;
+      btnDl.disabled = true;
+      btnDl.textContent = '启动中...';
       sendMsg({ action: ACTIONS.DOWNLOAD_ITEM, itemId: item.id, tabId: state.tabId }).then(function (res) {
-        if (!res || !res.ok) showToast((res && res.message) || '启动下载失败', true);
+        if (!res || !res.ok) {
+          btnDl.disabled = false;
+          btnDl.textContent = getDownloadBtnLabel(item, state.progressByItemId[item.id]);
+          showToast((res && res.message) || '启动下载失败', true);
+        }
       });
     });
 
     actions.appendChild(btnCopy);
+    actions.appendChild(btnCancel);
     actions.appendChild(btnDl);
     card.appendChild(actions);
 
@@ -366,6 +401,7 @@
       card: card,
       actions: actions,
       btnDl: btnDl,
+      btnCancel: btnCancel,
       progressWrap: null,
       progressFill: null,
       progressText: null

@@ -72,3 +72,49 @@ test('最小体积 0 能保存', async () => {
   const { settings } = await bg.send({ action: 'SAVE_SETTINGS', settings: { minVideoSizeKB: 0 } });
   assert.equal(settings.minVideoSizeKB, 0);
 });
+
+test('关闭优先 H.264 时 altUrl 配对使用 altFallbackUrls 且 DNR 使用精确 urlFilter', async () => {
+  const bg = await loadBackground({ preferH264: false });
+  await bg.send({
+    action: 'REPORT_MEDIA',
+    items: [video(1, {
+      url: 'https://v.douyinvod.com/h264/main.mp4',
+      fallbackUrls: ['https://v2.douyinvod.com/h264/bak.mp4'],
+      altUrl: 'https://v.douyinvod.com/hevc/main.mp4',
+      altFallbackUrls: ['https://v2.douyinvod.com/hevc/bak.mp4']
+    })]
+  }, FEED);
+  const { items } = await bg.send({ action: 'GET_TAB_MEDIA', tabId: 1 });
+  await bg.send({ action: 'DOWNLOAD_ITEM', tabId: 1, itemId: items[0].id });
+  await sleep(40);
+  const dl = bg.state.downloads[0];
+  assert.equal(dl.url, 'https://v.douyinvod.com/hevc/main.mp4');
+  assert.deepEqual(dl.fallbackUrls, ['https://v2.douyinvod.com/hevc/bak.mp4']);
+  assert.ok(bg.state.dnrRules.length > 0 && bg.state.dnrRules.every((r) => r.condition && !!r.condition.urlFilter));
+});
+
+test('CANCEL_DOWNLOAD 会释放并发槽位并清理 DNR 规则', async () => {
+  const bg = await loadBackground();
+  await bg.send({ action: 'REPORT_MEDIA', items: [video(1), video(2)] }, FEED);
+  const { items } = await bg.send({ action: 'GET_TAB_MEDIA', tabId: 1 });
+  await bg.send({ action: 'DOWNLOAD_ITEM', tabId: 1, itemId: items[0].id });
+  await sleep(40);
+  const dlId = bg.state.downloads[0].downloadId;
+  const res = await bg.send({ action: 'CANCEL_DOWNLOAD', downloadId: dlId });
+  assert.equal(res.ok, true);
+  assert.equal(bg.state.dnrRules.length, 0);
+});
+
+test('混合批量队列独立控制视频 2 并发与原图 6 并发', async () => {
+  const bg = await loadBackground();
+  const img = (n) => video(n, { url: `https://p3.douyinpic.com/mix_${n}.png`, mediaType: 'image', imageIndex: n });
+  const batch = [video(1), video(2), video(3), img(1), img(2), img(3), img(4), img(5), img(6), img(7)];
+  await bg.send({ action: 'REPORT_MEDIA', items: batch }, FEED);
+  const { items } = await bg.send({ action: 'GET_TAB_MEDIA', tabId: 1 });
+  await bg.send({ action: 'BATCH_DOWNLOAD', tabId: 1, itemIds: items.map((x) => x.id) });
+  await sleep(60);
+  const vCount = bg.state.downloads.filter((d) => d.mediaType !== 'image').length;
+  const iCount = bg.state.downloads.filter((d) => d.mediaType === 'image').length;
+  assert.equal(vCount, 2);
+  assert.equal(iCount, 6);
+});

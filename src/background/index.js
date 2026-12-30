@@ -82,13 +82,32 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
     const detailRouteChanged = !!(nextRouteKey && prevRouteKey !== nextRouteKey);
 
     if (originChanged || pageRouteChanged || detailRouteChanged) {
-      state.tabMedia[tabId] = [];
-      state.tabMetaHints[tabId] = [];
+      const nextRouteId = S.getRouteEntityId(nextRouteKey);
+      const keepRecentMs = Date.now() - 5000;
+      const canPreserveForNewRoute = !originChanged && !!nextRouteId;
+      const preservedMedia = canPreserveForNewRoute
+        ? (state.tabMedia[tabId] || []).filter(function (it) {
+            return it && (it.ts || 0) >= keepRecentMs && S.itemHasId(it, nextRouteId);
+          })
+        : [];
+      const preservedHints = canPreserveForNewRoute
+        ? (state.tabMetaHints[tabId] || []).filter(function (h) {
+            return h && (h.ts || 0) >= keepRecentMs && (
+              String(h.awemeId || '') === nextRouteId ||
+              String(h.awemeId || '').startsWith(nextRouteId + '_')
+            );
+          })
+        : [];
+
+      state.tabMedia[tabId] = preservedMedia;
+      state.tabMetaHints[tabId] = preservedHints;
       state.tabMseInfo[tabId] = null;
       delete state.tabLastAudioTs[tabId];
       delete state.tabSplitCandidates[tabId];
       delete state.tabActiveVideo[tabId];
-      notifyMediaListCleared(tabId);
+      if (!preservedMedia.length) {
+        notifyMediaListCleared(tabId);
+      }
       notifyTabMediaUpdated(tabId, true);
     }
     state.tabOriginMap[tabId] = parsed.origin;

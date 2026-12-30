@@ -5,6 +5,8 @@
   // Supports both synchronous in-memory remuxing and OPFS disk-backed streaming remuxing.
 
   const STREAM_SLICE_BYTES = 4 * 1024 * 1024;
+  const FLUSH_BUF_BYTES = 4 * 1024 * 1024;
+  const PREFETCH_MOOF_MAX_BYTES = 512 * 1024;
   const UINT32_MAX = 0xffffffff;
 
   function readAscii4(u8, offset) {
@@ -421,29 +423,58 @@
     const fileSize = blob.size;
 
     const topBoxes = [];
+    const prefetchedMoofs = new Map();
+    let prefetchedHdr = null;
+    let prefetchedPos = -1;
     let pos = 0;
+
     while (pos + 8 <= fileSize) {
-      const hdrLen = Math.min(16, fileSize - pos);
-      const hdr = new Uint8Array(await blob.slice(pos, pos + hdrLen).arrayBuffer());
+      let hdr;
+      if (prefetchedHdr && prefetchedPos === pos) {
+        hdr = prefetchedHdr;
+        prefetchedHdr = null;
+        prefetchedPos = -1;
+      } else {
+        const hdrLen = Math.min(16, fileSize - pos);
+        hdr = new Uint8Array(await blob.slice(pos, pos + hdrLen).arrayBuffer());
+      }
       const dv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
       let size = dv.getUint32(0, false);
       const type = readAscii4(hdr, 4);
       let headerSize = 8;
       if (size === 1) {
-        if (hdr.byteLength < 16) break;
-        size = readU64(dv, 8);
+        if (hdr.byteLength < 16) {
+          const fullHdr = new Uint8Array(await blob.slice(pos, Math.min(fileSize, pos + 16)).arrayBuffer());
+          if (fullHdr.byteLength < 16) break;
+          size = readU64(new DataView(fullHdr.buffer, fullHdr.byteOffset, fullHdr.byteLength), 8);
+        } else {
+          size = readU64(dv, 8);
+        }
         headerSize = 16;
       } else if (size === 0) {
         size = fileSize - pos;
       }
       if (size < headerSize || pos + size > fileSize) break;
-      topBoxes.push({
+
+      const boxEntry = {
         type: type,
         start: pos,
         dataStart: pos + headerSize,
         end: pos + size,
         size: size
-      });
+      };
+      topBoxes.push(boxEntry);
+
+      // Prefetch small moof + the immediately following box header (typically mdat) in a single slice
+      if (type === 'moof' && size <= PREFETCH_MOOF_MAX_BYTES) {
+        const fetchEnd = Math.min(fileSize, boxEntry.end + 16);
+        const combined = new Uint8Array(await blob.slice(pos, fetchEnd).arrayBuffer());
+        prefetchedMoofs.set(pos, combined.subarray(0, size));
+        if (combined.byteLength >= size + 8) {
+          prefetchedHdr = combined.subarray(size);
+          prefetchedPos = boxEntry.end;
+        }
+      }
       pos += size;
     }
 
@@ -468,7 +499,8 @@
       if (i + 1 < topBoxes.length && topBoxes[i + 1].type === 'mdat') {
         fallbackMdatDataStart = topBoxes[i + 1].dataStart;
       }
-      const moofU8 = new Uint8Array(await blob.slice(b.start, b.end).arrayBuffer());
+      const moofU8 = prefetchedMoofs.get(b.start) || new Uint8Array(await blob.slice(b.start, b.end).arrayBuffer());
+      prefetchedMoofs.delete(b.start);
       const moofLocal = {
         type: 'moof',
         start: 0,
@@ -651,10 +683,23 @@
   }
 
   function buildMvhd(movieTimescale, movieDuration, nextTrackId) {
+    if (movieDuration > UINT32_MAX) {
+      const p = new Uint8Array(108);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(16, movieTimescale >>> 0, false);
+      writeU64(dv, 20, movieDuration);
+      dv.setUint32(28, 0x00010000, false);
+      dv.setUint16(32, 0x0100, false);
+      dv.setUint32(44, 0x00010000, false);
+      dv.setUint32(60, 0x00010000, false);
+      dv.setUint32(76, 0x40000000, false);
+      dv.setUint32(104, nextTrackId >>> 0, false);
+      return fullBox('mvhd', 1, 0, p);
+    }
     const p = new Uint8Array(96);
     const dv = new DataView(p.buffer);
     dv.setUint32(8, movieTimescale >>> 0, false);
-    dv.setUint32(12, Math.min(movieDuration, UINT32_MAX) >>> 0, false);
+    dv.setUint32(12, movieDuration >>> 0, false);
     dv.setUint32(16, 0x00010000, false);
     dv.setUint16(20, 0x0100, false);
     dv.setUint32(32, 0x00010000, false);
@@ -665,10 +710,22 @@
   }
 
   function buildTkhd(track, trackId, movieDuration) {
+    if (movieDuration > UINT32_MAX) {
+      const p = new Uint8Array(92);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(16, trackId >>> 0, false);
+      writeU64(dv, 24, movieDuration);
+      dv.setUint16(42, track.handlerType === 'soun' ? 1 : 0, false);
+      dv.setUint16(44, track.handlerType === 'soun' ? 0x0100 : 0, false);
+      p.set(track.matrix, 48);
+      dv.setUint32(84, track.handlerType === 'vide' ? track.width >>> 0 : 0, false);
+      dv.setUint32(88, track.handlerType === 'vide' ? track.height >>> 0 : 0, false);
+      return fullBox('tkhd', 1, 3, p);
+    }
     const p = new Uint8Array(80);
     const dv = new DataView(p.buffer);
     dv.setUint32(8, trackId >>> 0, false);
-    dv.setUint32(16, Math.min(movieDuration, UINT32_MAX) >>> 0, false);
+    dv.setUint32(16, movieDuration >>> 0, false);
     dv.setUint16(30, track.handlerType === 'soun' ? 1 : 0, false);
     dv.setUint16(32, track.handlerType === 'soun' ? 0x0100 : 0, false);
     p.set(track.matrix, 36);
@@ -689,10 +746,18 @@
   }
 
   function buildMdhd(track) {
+    if (track.totalDuration > UINT32_MAX) {
+      const p = new Uint8Array(32);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(16, track.timescale >>> 0, false);
+      writeU64(dv, 20, track.totalDuration);
+      dv.setUint16(28, track.language || 0x55c4, false);
+      return fullBox('mdhd', 1, 0, p);
+    }
     const p = new Uint8Array(20);
     const dv = new DataView(p.buffer);
     dv.setUint32(8, track.timescale >>> 0, false);
-    dv.setUint32(12, Math.min(track.totalDuration, UINT32_MAX) >>> 0, false);
+    dv.setUint32(12, track.totalDuration >>> 0, false);
     dv.setUint16(16, track.language || 0x55c4, false);
     return fullBox('mdhd', 0, 0, p);
   }
@@ -749,8 +814,8 @@
       );
     }
 
-    const vChunks = groupSamplesIntoChunks(videoTrack, 1.0);
-    const aChunks = groupSamplesIntoChunks(audioTrack, 1.0);
+    const vChunks = groupSamplesIntoChunks(videoTrack, 2.0);
+    const aChunks = groupSamplesIntoChunks(audioTrack, 2.0);
 
     const timeline = [];
     for (let i = 0; i < vChunks.length; i++) {
@@ -849,12 +914,54 @@
     return new Blob(blobParts, { type: 'video/mp4' });
   }
 
-  async function writeBlobRangeInSlices(srcBlob, start, end, writable, onChunkWritten) {
+  function createBufferedWriter(writable, bufSize) {
+    let pending = [];
+    let pendingBytes = 0;
+
+    const flush = async function () {
+      if (!pendingBytes) return;
+      if (pending.length === 1) {
+        const single = pending[0];
+        pending = [];
+        pendingBytes = 0;
+        await writable.write(single);
+        return;
+      }
+      const merged = new Uint8Array(pendingBytes);
+      let pos = 0;
+      for (let i = 0; i < pending.length; i++) {
+        merged.set(pending[i], pos);
+        pos += pending[i].byteLength;
+      }
+      pending = [];
+      pendingBytes = 0;
+      await writable.write(merged);
+    };
+
+    return {
+      write: async function (u8) {
+        if (!u8 || !u8.byteLength) return;
+        if (u8.byteLength >= bufSize) {
+          await flush();
+          await writable.write(u8);
+          return;
+        }
+        pending.push(u8);
+        pendingBytes += u8.byteLength;
+        if (pendingBytes >= bufSize) {
+          await flush();
+        }
+      },
+      flush: flush
+    };
+  }
+
+  async function writeBlobRangeInSlices(srcBlob, start, end, bufWriter, onChunkWritten) {
     let cur = start;
     while (cur < end) {
       const sliceEnd = Math.min(cur + STREAM_SLICE_BYTES, end);
       const buf = new Uint8Array(await srcBlob.slice(cur, sliceEnd).arrayBuffer());
-      await writable.write(buf);
+      await bufWriter.write(buf);
       cur = sliceEnd;
       if (onChunkWritten) onChunkWritten(buf.byteLength);
     }
@@ -877,9 +984,10 @@
     const videoBlob = layout.videoFirstArg ? p1.blob : p2.blob;
     const audioBlob = layout.videoFirstArg ? p2.blob : p1.blob;
 
-    await writable.write(layout.ftyp);
-    await writable.write(layout.moov);
-    await writable.write(layout.mdatHeader);
+    const bufWriter = createBufferedWriter(writable, FLUSH_BUF_BYTES);
+    await bufWriter.write(layout.ftyp);
+    await bufWriter.write(layout.moov);
+    await bufWriter.write(layout.mdatHeader);
 
     let written = 0;
     const total = layout.totalMdatPayload;
@@ -901,14 +1009,15 @@
         if (samp.offset === runEnd) {
           runEnd += samp.size;
         } else {
-          await writeBlobRangeInSlices(srcBlob, runStart, runEnd, writable, reportDelta);
+          await writeBlobRangeInSlices(srcBlob, runStart, runEnd, bufWriter, reportDelta);
           runStart = samp.offset;
           runEnd = runStart + samp.size;
         }
       }
-      await writeBlobRangeInSlices(srcBlob, runStart, runEnd, writable, reportDelta);
+      await writeBlobRangeInSlices(srcBlob, runStart, runEnd, bufWriter, reportDelta);
     }
 
+    await bufWriter.flush();
     return { bytesWritten: layout.ftyp.byteLength + layout.moov.byteLength + layout.mdatHeader.byteLength + written };
   }
 

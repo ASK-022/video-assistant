@@ -442,6 +442,7 @@
           fallbackUrls: chosenProg.fallbackUrls || [],
           altUrl: alt ? alt.url : '',
           altCodec: alt ? alt.codec : '',
+          altFallbackUrls: alt ? (alt.fallbackUrls || []) : [],
           mediaType: core.M3U8_EXT_RE.test(chosenProg.url) ? 'm3u8' : 'video',
           codec: chosenProg.codec,
           quality: core.formatQualityLabel(chosenProg.width, chosenProg.height),
@@ -461,9 +462,13 @@
         });
         extracted = true;
       } else if (chosenDash && dashAudioUrl) {
+        const altDash = dashAny && dashAny.url !== chosenDash.url ? dashAny : null;
         outMedia.push({
           url: chosenDash.url,
           videoFallbackUrls: chosenDash.fallbackUrls || [],
+          altUrl: altDash ? altDash.url : '',
+          altCodec: altDash ? altDash.codec : '',
+          altFallbackUrls: altDash ? (altDash.fallbackUrls || []) : [],
           audioUrl: dashAudioUrl,
           audioFallbackUrls: dashAudioFallbacks,
           mediaType: 'dash',

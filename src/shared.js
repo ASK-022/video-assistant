@@ -46,7 +46,9 @@
     OFFSCREEN_ERROR: 'OFFSCREEN_ERROR',
     OFFSCREEN_UPDATE_REFERER: 'OFFSCREEN_UPDATE_REFERER',
     OFFSCREEN_REVOKE_BLOB: 'OFFSCREEN_REVOKE_BLOB',
-    OFFSCREEN_GC_OPFS: 'OFFSCREEN_GC_OPFS'
+    OFFSCREEN_GC_OPFS: 'OFFSCREEN_GC_OPFS',
+    OFFSCREEN_CANCEL: 'OFFSCREEN_CANCEL',
+    CANCEL_DOWNLOAD: 'CANCEL_DOWNLOAD'
   };
 
   const DOUYIN_DOMAINS = ['douyin.com', 'iesdouyin.com'];
@@ -885,6 +887,51 @@
     return (num / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   }
 
+  function formatSpeed(bytesPerSec) {
+    const num = Number(bytesPerSec);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    if (num < 1024) return Math.round(num) + ' B/s';
+    if (num < 1024 * 1024) return (num / 1024).toFixed(num >= 100 * 1024 ? 0 : 1) + ' KB/s';
+    return (num / (1024 * 1024)).toFixed(num >= 100 * 1024 * 1024 ? 0 : 1) + ' MB/s';
+  }
+
+  function rankBiliCdnUrl(url) {
+    const parsed = safeParseUrl(url);
+    if (!parsed) return 2;
+    const h = parsed.hostname.toLowerCase();
+    // Demote slow PCDN/MCDN/home-broadband/raw-IP nodes
+    if (
+      /mcdn\.bilivideo\.cn/i.test(h) ||
+      /szbdyd\.com/i.test(h) ||
+      /^xy\d+x\d+/i.test(h) ||
+      /pcdn/i.test(h) ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) ||
+      h.includes(':')
+    ) {
+      return 2;
+    }
+    // Prioritize official commercial mirror/OSS CDN nodes
+    if (
+      /^upos-.*mirror.*\.bilivideo\.com$/i.test(h) ||
+      /^upos-.*estgoss.*\.bilivideo\.com$/i.test(h) ||
+      /^upos-.*\.bilivideo\.com$/i.test(h)
+    ) {
+      return 0;
+    }
+    if (/(?:bilivideo\.(?:com|cn)|akamaized\.net|acgvideo\.com)$/i.test(h)) {
+      return 1;
+    }
+    return 1;
+  }
+
+  function sortBiliCdnUrls(urls) {
+    if (!Array.isArray(urls) || urls.length <= 1) return Array.isArray(urls) ? urls.slice() : [];
+    return urls
+      .map(function (u, idx) { return { u: u, r: rankBiliCdnUrl(u), idx: idx }; })
+      .sort(function (a, b) { return (a.r - b.r) || (a.idx - b.idx); })
+      .map(function (entry) { return entry.u; });
+  }
+
   function formatDuration(seconds) {
     const s = Number(seconds);
     if (!Number.isFinite(s) || s <= 0) return '';
@@ -988,6 +1035,9 @@
     inferExtension,
     buildDownloadPath,
     formatBytes,
+    formatSpeed,
+    rankBiliCdnUrl,
+    sortBiliCdnUrls,
     formatDuration,
     formatTimeAgo,
     shouldShowFloatingUi

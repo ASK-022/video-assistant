@@ -3,18 +3,37 @@
 
   const S = globalThis.VideoAssistantShared;
   const ACTIONS = (S && S.ACTIONS) || {};
+  const SCRIPT_URL = (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) || '';
 
-  const MAX_RAM_BLOB_BYTES = 250 * 1024 * 1024; // 250 MB fallback cap when OPFS unavailable
-  const MAX_RAM_DASH_BYTES = 600 * 1024 * 1024; // 600 MB fallback cap for DASH when OPFS unavailable
-  const RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
+  const MAX_RAM_BLOB_BYTES = 250 * 1024 * 1024; // Fallback cap when OPFS unavailable
+  const MAX_RAM_DASH_BYTES = 600 * 1024 * 1024; // Fallback cap for DASH when OPFS unavailable
+  const RAM_FAST_PATH_BYTES = 64 * 1024 * 1024; // <= 64 MB stays in RAM to avoid OPFS double-write
+  const WRITE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MB coalescing buffer for WritableStream
+  const WORKER_BATCH_BYTES = 1024 * 1024; // 1 MB batching per Range worker before OPFS writeAt IPC
+  const PROBE_BYTES = 131072; // 128 KB Range probe
+  const MULTI_RANGE_MIN_BYTES = 4 * 1024 * 1024; // Enable parallel Range above 4 MB
+  const RANGE_CHUNK_SMALL = 4 * 1024 * 1024;
+  const RANGE_CHUNK_LARGE = 8 * 1024 * 1024;
+  const RANGE_CHUNK_LARGE_THRESHOLD = 128 * 1024 * 1024;
   const RANGE_MAX_RETRIES = 3;
-  const HLS_CONCURRENCY = 4;
+  const CHUNK_STALL_TIMEOUT_MS = 12000;
+  const HLS_CONCURRENCY = 8;
   const HLS_MAX_RETRIES = 3;
+  const HLS_FLUSH_BACKPRESSURE = 16;
   const OPFS_DIR_NAME = 'va_downloads';
+  const PROGRESS_THROTTLE_MS = 180;
+  const SPEED_WINDOW_MS = 2500;
 
   const blobRegistry = new Map(); // blobUrl -> { downloadId, opfsFileName }
   const activeTempFiles = new Set(); // opfsFileName currently being written or muxed
+  const activeDownloadControllers = new Map(); // downloadId -> AbortController (with .cancelled flag)
+  const activeRefererByDownload = new Map(); // downloadId -> current DNR referer string
+
   let opfsDirPromise = null;
+  let opfsWorker = null;
+  let opfsWorkerUnsupported = false;
+  let workerReqSeq = 1;
+  const workerPending = new Map();
 
   function sendBg(msg) {
     return new Promise(function (resolve) {
@@ -42,6 +61,13 @@
     if (!m) return 0;
     const n = parseInt(m[1], 10);
     return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function formatSpeed(bps) {
+    if (S && typeof S.formatSpeed === 'function') return S.formatSpeed(bps);
+    if (!Number.isFinite(bps) || bps <= 0) return '';
+    if (bps < 1024 * 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+    return (bps / (1024 * 1024)).toFixed(1) + ' MB/s';
   }
 
   function swapExtension(filename, newExt) {
@@ -73,6 +99,10 @@
     return !!(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
   }
 
+  function isAbortError(err) {
+    return !!(err && (err.name === 'AbortError' || /aborted|取消|中止/i.test(String(err.message || ''))));
+  }
+
   function formatStorageError(err, fallbackMsg) {
     if (isQuotaError(err)) {
       return '视频体积超出浏览器可用存储上限，请释放磁盘空间后重试';
@@ -83,8 +113,58 @@
     return (err && err.message) || fallbackMsg || '下载出错';
   }
 
+  function createSpeedTracker() {
+    const samples = [];
+    return {
+      add: function (bytes) {
+        if (!bytes || bytes <= 0) return;
+        const now = Date.now();
+        samples.push({ ts: now, bytes: bytes });
+        const cutoff = now - SPEED_WINDOW_MS;
+        while (samples.length > 1 && samples[0].ts < cutoff) {
+          samples.shift();
+        }
+      },
+      getSpeed: function () {
+        if (!samples.length) return 0;
+        const now = Date.now();
+        const cutoff = now - SPEED_WINDOW_MS;
+        while (samples.length > 0 && samples[0].ts < cutoff) {
+          samples.shift();
+        }
+        if (!samples.length) return 0;
+        let sum = 0;
+        for (let i = 0; i < samples.length; i++) sum += samples[i].bytes;
+        const elapsed = Math.max(now - samples[0].ts, 200);
+        return (sum * 1000) / elapsed;
+      }
+    };
+  }
+
+  function mergeChunks(chunks, totalBytes) {
+    if (chunks.length === 1) return chunks[0];
+    const out = new Uint8Array(totalBytes);
+    let pos = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], pos);
+      pos += chunks[i].byteLength;
+    }
+    return out;
+  }
+
+  function createCancelledError() {
+    const err = new Error('下载已取消');
+    err.name = 'AbortError';
+    err.cancelled = true;
+    return err;
+  }
+
+  function isControllerCancelled(ctrl) {
+    return !!(ctrl && ctrl.cancelled);
+  }
+
   // =========================================================================
-  // Phase 4: OPFS Disk-Backed Temp Storage (with transparent RAM fallback)
+  // OPFS Disk-Backed Storage + Dedicated SyncAccessHandle Worker + Tiered Sink
   // =========================================================================
   function getOpfsDir() {
     if (opfsDirPromise) return opfsDirPromise;
@@ -101,6 +181,98 @@
         return null;
       });
     return opfsDirPromise;
+  }
+
+  function resolveOpfsWorkerUrl() {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        return chrome.runtime.getURL('src/opfs-worker.js');
+      }
+    } catch (_) {
+      // Fallback below
+    }
+    if (SCRIPT_URL) {
+      try {
+        return new URL('opfs-worker.js', SCRIPT_URL).href;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    if (typeof location !== 'undefined' && location.href) {
+      try {
+        return new URL('opfs-worker.js', location.href).href;
+      } catch (_) {
+        // Ignore
+      }
+    }
+    return '';
+  }
+
+  function failAllWorkerPending(err) {
+    workerPending.forEach(function (entry) {
+      entry.reject(err);
+    });
+    workerPending.clear();
+  }
+
+  function getOpfsWorker() {
+    if (opfsWorkerUnsupported || typeof Worker !== 'function') return null;
+    if (opfsWorker) return opfsWorker;
+    const workerUrl = resolveOpfsWorkerUrl();
+    if (!workerUrl) {
+      opfsWorkerUnsupported = true;
+      return null;
+    }
+    try {
+      opfsWorker = new Worker(workerUrl);
+      opfsWorker.onmessage = function (ev) {
+        const msg = ev && ev.data;
+        if (!msg || !msg.reqId) return;
+        const entry = workerPending.get(msg.reqId);
+        if (!entry) return;
+        workerPending.delete(msg.reqId);
+        if (msg.ok) {
+          entry.resolve(msg);
+        } else {
+          const err = new Error(msg.error || 'OPFS worker error');
+          if (msg.name) err.name = msg.name;
+          if (msg.unsupported) err.unsupported = true;
+          entry.reject(err);
+        }
+      };
+      opfsWorker.onerror = function (ev) {
+        opfsWorkerUnsupported = true;
+        if (S) S.debugLog('offscreen', 'OPFS worker failed, falling back to WritableStream', ev && ev.message);
+        try { opfsWorker.terminate(); } catch (_) { /* ignore */ }
+        opfsWorker = null;
+        failAllWorkerPending(new Error('OPFS worker crashed'));
+      };
+      return opfsWorker;
+    } catch (err) {
+      opfsWorkerUnsupported = true;
+      if (S) S.debugLog('offscreen', 'OPFS worker init skipped', err);
+      opfsWorker = null;
+      return null;
+    }
+  }
+
+  function workerCall(payload, transferList) {
+    const w = getOpfsWorker();
+    if (!w) return Promise.reject(Object.assign(new Error('OPFS worker unavailable'), { unsupported: true }));
+    return new Promise(function (resolve, reject) {
+      const reqId = workerReqSeq++;
+      workerPending.set(reqId, { resolve: resolve, reject: reject });
+      try {
+        if (transferList && transferList.length) {
+          w.postMessage(Object.assign({ reqId: reqId }, payload), transferList);
+        } else {
+          w.postMessage(Object.assign({ reqId: reqId }, payload));
+        }
+      } catch (err) {
+        workerPending.delete(reqId);
+        reject(err);
+      }
+    });
   }
 
   async function deleteOpfsFile(fileName) {
@@ -140,81 +312,309 @@
     return toRemove.length;
   }
 
-  async function createTempSink(fileName, maxRamBytes, preferOpfs) {
-    const safeName = String(fileName || ('va_' + Date.now())).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const dir = preferOpfs !== false ? await getOpfsDir() : null;
-    if (dir) {
-      try {
-        const handle = await dir.getFileHandle(safeName, { create: true });
-        if (typeof handle.createWritable === 'function') {
-          const writable = await handle.createWritable({ keepExistingData: false });
-          activeTempFiles.add(safeName);
-          let bytes = 0;
-          let closed = false;
-          return {
-            isOpfs: true,
-            opfsFileName: safeName,
-            handle: handle,
-            writable: writable,
-            getSize: function () { return bytes; },
-            write: async function (u8) {
-              if (!u8 || !u8.byteLength) return;
-              await writable.write(u8);
-              bytes += u8.byteLength;
-            },
-            finalize: async function (mimeType) {
-              if (!closed) {
-                closed = true;
-                await writable.close();
-              }
-              const file = await handle.getFile();
-              void mimeType;
-              return { blob: file, opfsFileName: safeName, isOpfs: true, size: file.size };
-            },
-            abort: async function () {
-              if (!closed) {
-                closed = true;
-                try { await writable.abort(); } catch (_) { /* ignore */ }
-              }
-              await deleteOpfsFile(safeName);
-            }
-          };
+  function sanitizeTempName(fileName) {
+    return String(fileName || ('va_' + Date.now())).replace(/[^a-zA-Z0-9._-]/g, '_');
+  }
+
+  async function createOpfsWorkerSink(safeName) {
+    const dir = await getOpfsDir();
+    if (!dir) return null;
+    try {
+      const openRes = await workerCall({ cmd: 'open', fileName: safeName, truncate: true });
+      if (!openRes || !openRes.ok) return null;
+      const handle = await dir.getFileHandle(safeName, { create: true });
+      activeTempFiles.add(safeName);
+      let maxEnd = 0;
+      let seqCursor = 0;
+      let closed = false;
+
+      const sendWriteAt = async function (offset, u8) {
+        if (!u8 || !u8.byteLength) return;
+        let payload = u8;
+        if (u8.byteOffset !== 0 || u8.byteLength !== u8.buffer.byteLength) {
+          payload = u8.slice();
         }
-      } catch (err) {
-        if (S) S.debugLog('offscreen', 'OPFS sink fallback to RAM', safeName, err);
-      }
+        const byteLen = payload.byteLength;
+        await workerCall(
+          { cmd: 'writeAt', fileName: safeName, offset: offset, data: payload.buffer },
+          [payload.buffer]
+        );
+        const end = offset + byteLen;
+        if (end > maxEnd) maxEnd = end;
+      };
+
+      return {
+        isOpfs: true,
+        isWorkerOpfs: true,
+        opfsFileName: safeName,
+        getSize: function () { return maxEnd; },
+        write: async function (u8) {
+          if (!u8 || !u8.byteLength) return;
+          const off = seqCursor;
+          seqCursor += u8.byteLength;
+          await sendWriteAt(off, u8);
+        },
+        writeAt: sendWriteAt,
+        finalize: async function () {
+          if (!closed) {
+            closed = true;
+            await workerCall({ cmd: 'close', fileName: safeName });
+          }
+          const file = await handle.getFile();
+          return { blob: file, opfsFileName: safeName, isOpfs: true, size: file.size };
+        },
+        abort: async function () {
+          if (!closed) {
+            closed = true;
+            try { await workerCall({ cmd: 'abort', fileName: safeName }); } catch (_) { /* ignore */ }
+          }
+          await deleteOpfsFile(safeName);
+        }
+      };
+    } catch (err) {
+      if (err && err.unsupported) opfsWorkerUnsupported = true;
+      if (S) S.debugLog('offscreen', 'OPFS worker sink fallback to WritableStream', safeName, err);
+      return null;
+    }
+  }
+
+  // Buffered FileSystemWritableFileStream sink (4 MB coalescing buffer avoids 16 KB Mojo IPC storms)
+  async function createOpfsWritableSink(safeName, rawUnbuffered) {
+    const dir = await getOpfsDir();
+    if (!dir) return null;
+    try {
+      const handle = await dir.getFileHandle(safeName, { create: true });
+      if (typeof handle.createWritable !== 'function') return null;
+      const writable = await handle.createWritable({ keepExistingData: false });
+      activeTempFiles.add(safeName);
+      let maxEnd = 0;
+      let closed = false;
+      let writeChain = Promise.resolve();
+      let bufChunks = [];
+      let bufBytes = 0;
+
+      const flushSeqBuffer = async function () {
+        if (!bufBytes) return;
+        const merged = mergeChunks(bufChunks, bufBytes);
+        bufChunks = [];
+        bufBytes = 0;
+        await writable.write(merged);
+      };
+
+      const enqueueOp = function (fn) {
+        writeChain = writeChain.then(fn);
+        return writeChain;
+      };
+
+      return {
+        isOpfs: true,
+        isWorkerOpfs: false,
+        opfsFileName: safeName,
+        handle: handle,
+        writable: writable,
+        getSize: function () { return maxEnd; },
+        write: async function (u8) {
+          if (!u8 || !u8.byteLength) return;
+          maxEnd += u8.byteLength;
+          if (rawUnbuffered) {
+            await enqueueOp(function () { return writable.write(u8); });
+            return;
+          }
+          if (u8.byteLength >= WRITE_BUFFER_BYTES) {
+            await enqueueOp(async function () {
+              await flushSeqBuffer();
+              await writable.write(u8);
+            });
+            return;
+          }
+          bufChunks.push(u8);
+          bufBytes += u8.byteLength;
+          if (bufBytes >= WRITE_BUFFER_BYTES) {
+            await enqueueOp(flushSeqBuffer);
+          }
+        },
+        writeAt: async function (offset, u8) {
+          if (!u8 || !u8.byteLength) return;
+          const end = offset + u8.byteLength;
+          if (end > maxEnd) maxEnd = end;
+          await enqueueOp(async function () {
+            await flushSeqBuffer();
+            await writable.write({ type: 'write', position: offset, data: u8 });
+          });
+        },
+        finalize: async function () {
+          if (!closed) {
+            closed = true;
+            await enqueueOp(flushSeqBuffer);
+            await writable.close();
+          }
+          const file = await handle.getFile();
+          return { blob: file, opfsFileName: safeName, isOpfs: true, size: file.size };
+        },
+        abort: async function () {
+          bufChunks = [];
+          bufBytes = 0;
+          if (!closed) {
+            closed = true;
+            try { await writeChain.catch(function () {}); } catch (_) { /* ignore */ }
+            try { await writable.abort(); } catch (_) { /* ignore */ }
+          }
+          await deleteOpfsFile(safeName);
+        }
+      };
+    } catch (err) {
+      if (S) S.debugLog('offscreen', 'OPFS writable sink fallback to RAM', safeName, err);
+      return null;
+    }
+  }
+
+  async function createOpfsBestSink(safeName, useWorker) {
+    if (useWorker !== false) {
+      const ws = await createOpfsWorkerSink(safeName);
+      if (ws) return ws;
+    }
+    return createOpfsWritableSink(safeName, false);
+  }
+
+  // Tiered sink: <= 64 MB stays in RAM (no OPFS double-write), > 64 MB uses OPFS Worker SyncAccessHandle
+  async function createTieredSink(fileName, options) {
+    const opts = options || {};
+    const safeName = sanitizeTempName(fileName);
+    const expectedSize = Number(opts.expectedSize) || 0;
+    const maxRamBytes = Number(opts.maxRamBytes) || 0;
+    const forceOpfs = !!opts.forceOpfs;
+    const useWorker = opts.useWorker !== false;
+
+    if (forceOpfs || expectedSize > RAM_FAST_PATH_BYTES) {
+      const opfsSink = await createOpfsBestSink(safeName, useWorker);
+      if (opfsSink) return opfsSink;
     }
 
-    // Transparent RAM fallback
-    let chunks = [];
-    let bytes = 0;
+    let ramChunks = [];
+    let ramParts = []; // For random-offset writes: { offset, data }
+    let ramBytes = 0;
+    let isRandom = false;
+    let spilledSink = null;
+    let spillPromise = null;
+    let aborted = false;
+
+    const ensureSpilledToOpfs = async function () {
+      if (spilledSink) return spilledSink;
+      if (!spillPromise) {
+        spillPromise = (async function () {
+          const s = await createOpfsBestSink(safeName, useWorker);
+          if (!s) return null;
+          if (isRandom) {
+            ramParts.sort(function (a, b) { return a.offset - b.offset; });
+            for (let i = 0; i < ramParts.length; i++) {
+              await s.writeAt(ramParts[i].offset, ramParts[i].data);
+            }
+            ramParts = [];
+          } else {
+            for (let i = 0; i < ramChunks.length; i++) {
+              await s.write(ramChunks[i]);
+            }
+            ramChunks = [];
+          }
+          spilledSink = s;
+          return s;
+        })();
+      }
+      return spillPromise;
+    };
+
+    const enforceRamCap = function (incomingLen) {
+      if (maxRamBytes > 0 && ramBytes + incomingLen > maxRamBytes) {
+        const err = new Error('TOO_LARGE');
+        err.tooLarge = true;
+        throw err;
+      }
+    };
+
     return {
-      isOpfs: false,
-      opfsFileName: '',
-      getSize: function () { return bytes; },
+      get isOpfs() { return !!spilledSink; },
+      get isWorkerOpfs() { return !!(spilledSink && spilledSink.isWorkerOpfs); },
+      get opfsFileName() { return spilledSink ? spilledSink.opfsFileName : ''; },
+      getSize: function () { return spilledSink ? spilledSink.getSize() : ramBytes; },
       write: async function (u8) {
-        if (!u8 || !u8.byteLength) return;
-        if (maxRamBytes > 0 && bytes + u8.byteLength > maxRamBytes) {
-          const err = new Error('TOO_LARGE');
-          err.tooLarge = true;
-          throw err;
+        if (!u8 || !u8.byteLength || aborted) return;
+        if (spilledSink) {
+          await spilledSink.write(u8);
+          return;
         }
-        chunks.push(u8);
-        bytes += u8.byteLength;
+        if (spillPromise) {
+          const s = await spillPromise;
+          if (s) {
+            await s.write(u8);
+            return;
+          }
+        }
+        if (ramBytes + u8.byteLength > RAM_FAST_PATH_BYTES) {
+          const s = await ensureSpilledToOpfs();
+          if (s) {
+            await s.write(u8);
+            return;
+          }
+          enforceRamCap(u8.byteLength);
+        }
+        ramChunks.push(u8);
+        ramBytes += u8.byteLength;
+      },
+      writeAt: async function (offset, u8) {
+        if (!u8 || !u8.byteLength || aborted) return;
+        if (spilledSink) {
+          await spilledSink.writeAt(offset, u8);
+          return;
+        }
+        if (spillPromise) {
+          const s = await spillPromise;
+          if (s) {
+            await s.writeAt(offset, u8);
+            return;
+          }
+        }
+        isRandom = true;
+        if (ramBytes + u8.byteLength > RAM_FAST_PATH_BYTES) {
+          const s = await ensureSpilledToOpfs();
+          if (s) {
+            await s.writeAt(offset, u8);
+            return;
+          }
+          enforceRamCap(u8.byteLength);
+        }
+        ramParts.push({ offset: offset, data: u8 });
+        ramBytes += u8.byteLength;
       },
       finalize: async function (mimeType) {
-        const blob = new Blob(chunks, { type: mimeType || 'application/octet-stream' });
-        chunks = [];
+        if (spilledSink) {
+          return spilledSink.finalize(mimeType);
+        }
+        let parts;
+        if (isRandom) {
+          ramParts.sort(function (a, b) { return a.offset - b.offset; });
+          parts = ramParts.map(function (p) { return p.data; });
+          ramParts = [];
+        } else {
+          parts = ramChunks;
+          ramChunks = [];
+        }
+        const blob = new Blob(parts, { type: mimeType || 'application/octet-stream' });
         return { blob: blob, opfsFileName: '', isOpfs: false, size: blob.size };
       },
       abort: async function () {
-        chunks = [];
-        bytes = 0;
+        aborted = true;
+        ramChunks = [];
+        ramParts = [];
+        ramBytes = 0;
+        if (spilledSink) {
+          await spilledSink.abort();
+          spilledSink = null;
+        }
       }
     };
   }
 
-  // Bug #11b fix: safely read leading bytes across multiple small stream chunks
+  // Safely read leading bytes across multiple small stream chunks
   function readHeadBytes(chunks, maxCount) {
     const out = new Uint8Array(maxCount);
     let pos = 0;
@@ -269,16 +669,27 @@
     }
   }
 
-  async function fetchWithRefererFallback(url, referers, downloadId, extraHeaders, signal) {
+  // Only send OFFSCREEN_UPDATE_REFERER IPC when the active referer actually changes
+  async function ensureDownloadReferer(downloadId, referer) {
+    const nextRef = referer || '';
+    if (downloadId && activeRefererByDownload.get(downloadId) === nextRef) return;
+    await sendBg({
+      action: ACTIONS.OFFSCREEN_UPDATE_REFERER || 'OFFSCREEN_UPDATE_REFERER',
+      downloadId: downloadId,
+      referer: nextRef
+    });
+    if (downloadId) activeRefererByDownload.set(downloadId, nextRef);
+  }
+
+  async function fetchWithRefererFallback(url, referers, downloadId, extraHeaders, signal, startIdx) {
     const refList = Array.isArray(referers) && referers.length ? referers : [''];
+    const first = typeof startIdx === 'number' && startIdx >= 0 && startIdx < refList.length ? startIdx : 0;
     let lastStatus = 0;
 
-    for (let i = 0; i < refList.length; i++) {
-      await sendBg({
-        action: ACTIONS.OFFSCREEN_UPDATE_REFERER || 'OFFSCREEN_UPDATE_REFERER',
-        downloadId: downloadId,
-        referer: refList[i]
-      });
+    for (let offset = 0; offset < refList.length; offset++) {
+      const i = (first + offset) % refList.length;
+      if (signal && signal.aborted) throw createCancelledError();
+      await ensureDownloadReferer(downloadId, refList[i]);
       const opts = {
         method: 'GET',
         credentials: 'include',
@@ -286,7 +697,9 @@
       };
       if (signal) opts.signal = signal;
       const resp = await fetch(url, opts);
-      if (resp.ok || resp.status === 206) return resp;
+      if (resp.ok || resp.status === 206 || resp.status === 416) {
+        return { resp: resp, refererIndex: i };
+      }
       lastStatus = resp.status;
       if (resp.status !== 401 && resp.status !== 403) break;
     }
@@ -299,15 +712,13 @@
     return lower.includes('text/html') || lower.includes('application/json');
   }
 
-  // Bug #11a fix: streaming write + 206 multi-range maxBytes check + per-range retry
-  async function streamResponseIntoSink(resp, url, referers, downloadId, sink, maxRamBytes, onProgress, signal) {
+  // Single-stream reader (used when server returns 200 or for image downloads)
+  async function streamSingleResponseIntoSink(resp, sink, maxRamBytes, onDelta, signal) {
     const contentRange = resp.headers.get('content-range');
     const contentLength = parseInt(resp.headers.get('content-length'), 10) || 0;
-    const totalFromRange = parseContentRangeTotal(contentRange);
-    const totalSize = totalFromRange || contentLength || 0;
-    const enforceMaxBytes = !sink.isOpfs && maxRamBytes > 0 ? maxRamBytes : 0;
+    const totalSize = parseContentRangeTotal(contentRange) || contentLength || 0;
 
-    if (enforceMaxBytes > 0 && totalSize > enforceMaxBytes) {
+    if (!sink.isOpfs && totalSize > RAM_FAST_PATH_BYTES && maxRamBytes > 0 && totalSize > maxRamBytes) {
       try {
         if (resp.body && resp.body.cancel) await resp.body.cancel();
       } catch (_) { /* ignore */ }
@@ -320,86 +731,340 @@
     const reader = resp.body ? resp.body.getReader() : null;
     if (reader) {
       while (true) {
-        if (signal && signal.aborted) throw new Error('下载已取消');
+        if (signal && signal.aborted) {
+          try { await reader.cancel(); } catch (_) { /* ignore */ }
+          throw createCancelledError();
+        }
         const res = await reader.read();
         if (res.done) break;
-        if (enforceMaxBytes > 0 && loaded + res.value.byteLength > enforceMaxBytes) {
-          await reader.cancel();
-          const err = new Error('TOO_LARGE');
-          err.tooLarge = true;
-          throw err;
-        }
+        const chunkLen = res.value.byteLength;
         await sink.write(res.value);
-        loaded += res.value.byteLength;
-        if (onProgress) onProgress(loaded, totalSize);
+        loaded += chunkLen;
+        if (onDelta) onDelta(chunkLen, loaded, totalSize);
       }
     } else {
       const buf = new Uint8Array(await resp.arrayBuffer());
-      if (enforceMaxBytes > 0 && buf.byteLength > enforceMaxBytes) {
-        const err = new Error('TOO_LARGE');
-        err.tooLarge = true;
-        throw err;
-      }
+      const bufLen = buf.byteLength;
       await sink.write(buf);
-      loaded = buf.byteLength;
-      if (onProgress) onProgress(loaded, totalSize || loaded);
+      loaded = bufLen;
+      if (onDelta) onDelta(bufLen, loaded, totalSize || loaded);
     }
-
-    if (resp.status === 206 && totalFromRange > 0 && loaded < totalFromRange) {
-      while (loaded < totalFromRange) {
-        if (signal && signal.aborted) throw new Error('下载已取消');
-        const end = Math.min(loaded + RANGE_CHUNK_BYTES - 1, totalFromRange - 1);
-        const rangeHeader = { Range: 'bytes=' + loaded + '-' + end };
-        let rangeBuf = null;
-        let lastRangeErr = null;
-
-        for (let attempt = 0; attempt < RANGE_MAX_RETRIES; attempt++) {
-          try {
-            const rangeResp = await fetchWithRefererFallback(url, referers, downloadId, rangeHeader, signal);
-            if (rangeResp.status !== 206 && !rangeResp.ok) {
-              throw new Error('HTTP ' + rangeResp.status);
-            }
-            rangeBuf = new Uint8Array(await rangeResp.arrayBuffer());
-            break;
-          } catch (err) {
-            if (signal && signal.aborted) throw err;
-            lastRangeErr = err;
-            await new Promise(function (resolve) { setTimeout(resolve, 250 * (attempt + 1)); });
-          }
-        }
-        if (!rangeBuf) {
-          throw new Error('分段拉取失败（' + ((lastRangeErr && lastRangeErr.message) || '未知错误') + '）');
-        }
-        if (rangeBuf.byteLength === 0) break;
-        if (enforceMaxBytes > 0 && loaded + rangeBuf.byteLength > enforceMaxBytes) {
-          const err = new Error('TOO_LARGE');
-          err.tooLarge = true;
-          throw err;
-        }
-        await sink.write(rangeBuf);
-        loaded += rangeBuf.byteLength;
-        if (onProgress) onProgress(loaded, totalFromRange);
-      }
-    }
-
-    return { loaded: loaded, totalSize: totalSize };
+    return { loaded: loaded, totalSize: totalSize || loaded };
   }
 
-  async function downloadUrlsToSink(urls, referers, downloadId, tempName, maxRamBytes, onProgress, signal) {
-    let lastErr = null;
-    for (let i = 0; i < urls.length; i++) {
-      const url = urls[i];
-      const sink = await createTempSink(tempName, maxRamBytes, true);
+  // Fetch a single byte range [start, end] (inclusive) with stall timeout, truncation loop, and CDN rotation
+  async function fetchRangeSliceIntoSink(urls, referers, preferredRefIdx, downloadId, sink, slice, totalSize, onBytes, signal) {
+    let cur = slice.start;
+    const end = slice.end;
+    let attempt = 0;
+
+    while (cur <= end) {
+      if (signal && signal.aborted) throw createCancelledError();
+      const urlIdx = (slice.idx + attempt) % urls.length;
+      const targetUrl = urls[urlIdx];
+      const sliceCtrl = new AbortController();
+      let stalled = false;
+      let stallTimer = null;
+
+      const resetStallTimer = function () {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(function () {
+          stalled = true;
+          sliceCtrl.abort();
+        }, CHUNK_STALL_TIMEOUT_MS);
+      };
+
+      const onParentAbort = function () {
+        sliceCtrl.abort();
+      };
+      if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+
+      let pendingChunks = [];
+      let pendingBytes = 0;
+      let inFlightWriteBytes = 0;
+      let writeCursor = cur;
+      let committedBytesThisAttempt = 0;
+      let reader = null;
+
+      const flushPending = async function () {
+        if (!pendingBytes) return;
+        const merged = mergeChunks(pendingChunks, pendingBytes);
+        const byteLen = merged.byteLength;
+        pendingChunks = [];
+        pendingBytes = 0;
+        inFlightWriteBytes = byteLen;
+        try {
+          await sink.writeAt(writeCursor, merged);
+          writeCursor += byteLen;
+          cur = writeCursor;
+          committedBytesThisAttempt += byteLen;
+        } finally {
+          inFlightWriteBytes = 0;
+        }
+      };
+
       try {
-        const resp = await fetchWithRefererFallback(url, referers, downloadId, null, signal);
+        resetStallTimer();
+        const rangeHeader = { Range: 'bytes=' + cur + '-' + end };
+        // Prefer direct fetch with verified referer index to avoid unnecessary IPC
+        const refList = Array.isArray(referers) && referers.length ? referers : [''];
+        const refIdx = typeof preferredRefIdx === 'number' ? preferredRefIdx : 0;
+        await ensureDownloadReferer(downloadId, refList[refIdx] || '');
+        const resp = await fetch(targetUrl, {
+          method: 'GET',
+          credentials: 'include',
+          headers: rangeHeader,
+          signal: sliceCtrl.signal
+        });
+
+        if (resp.status === 401 || resp.status === 403) {
+          throw new Error('HTTP ' + resp.status);
+        }
+        if (resp.status !== 206) {
+          try { if (resp.body && resp.body.cancel) await resp.body.cancel(); } catch (_) { /* ignore */ }
+          throw new Error('CDN 不支持 Range (HTTP ' + resp.status + ')');
+        }
+        const crTotal = parseContentRangeTotal(resp.headers.get('content-range'));
+        if (crTotal && totalSize && crTotal !== totalSize) {
+          try { if (resp.body && resp.body.cancel) await resp.body.cancel(); } catch (_) { /* ignore */ }
+          throw new Error('备用节点文件大小不一致');
+        }
+
+        const expectedMax = (end - cur) + 1;
+        let receivedThisResp = 0;
+        reader = resp.body ? resp.body.getReader() : null;
+
+        if (reader) {
+          while (receivedThisResp < expectedMax) {
+            if (signal && signal.aborted) throw createCancelledError();
+            const res = await reader.read();
+            if (res.done) break;
+            resetStallTimer();
+            let chunk = res.value;
+            if (!chunk || !chunk.byteLength) continue;
+            if (receivedThisResp + chunk.byteLength > expectedMax) {
+              chunk = chunk.subarray(0, expectedMax - receivedThisResp);
+            }
+            receivedThisResp += chunk.byteLength;
+            pendingChunks.push(chunk);
+            pendingBytes += chunk.byteLength;
+            if (onBytes) onBytes(chunk.byteLength);
+            if (pendingBytes >= WORKER_BATCH_BYTES) {
+              await flushPending();
+            }
+          }
+          await flushPending();
+        } else {
+          const raw = new Uint8Array(await resp.arrayBuffer());
+          resetStallTimer();
+          const chunk = raw.byteLength > expectedMax ? raw.subarray(0, expectedMax) : raw;
+          if (chunk.byteLength > 0) {
+            pendingChunks.push(chunk);
+            pendingBytes += chunk.byteLength;
+            if (onBytes) onBytes(chunk.byteLength);
+            await flushPending();
+          }
+        }
+
+        if (cur <= end && receivedThisResp === 0) {
+          throw new Error('分片返回空数据');
+        }
+        attempt = 0;
+      } catch (err) {
+        if (reader) {
+          try { await reader.cancel(); } catch (_) { /* ignore */ }
+        }
+        // Roll back uncommitted bytes reported to progress tracker
+        const uncommitted = pendingBytes + inFlightWriteBytes;
+        if (uncommitted > 0 && onBytes) {
+          onBytes(-uncommitted);
+        }
+        if (signal && signal.aborted) throw createCancelledError();
+        if (isQuotaError(err) || (err && err.tooLarge)) throw err;
+        attempt++;
+        const maxRetries = Math.max(RANGE_MAX_RETRIES, urls.length);
+        if (attempt >= maxRetries) {
+          throw new Error(stalled ? '分片下载超时，请重试' : ('分片拉取失败（' + ((err && err.message) || '未知错误') + '）'));
+        }
+        if (committedBytesThisAttempt === 0) {
+          await new Promise(function (resolve) { setTimeout(resolve, 200 * attempt); });
+        }
+      } finally {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (signal) signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+  }
+
+  // Adaptive multi-connection Range downloader with automatic single-stream fallback
+  async function downloadUrlsFast(urls, referers, downloadId, tempName, options) {
+    const opts = options || {};
+    const maxRamBytes = Number(opts.maxRamBytes) || 0;
+    const signal = opts.signal;
+    const onProgress = opts.onProgress;
+    const maxWorkersOverride = Number(opts.maxWorkers) || 0;
+    let lastErr = null;
+
+    for (let uIdx = 0; uIdx < urls.length; uIdx++) {
+      if (signal && signal.aborted) throw createCancelledError();
+      const primaryUrl = urls[uIdx];
+      let sink = null;
+
+      try {
+        let probeRes;
+        try {
+          probeRes = await fetchWithRefererFallback(
+            primaryUrl,
+            referers,
+            downloadId,
+            { Range: 'bytes=0-' + (PROBE_BYTES - 1) },
+            signal,
+            0
+          );
+        } catch (err) {
+          if (signal && signal.aborted) throw err;
+          throw err;
+        }
+
+        let resp = probeRes.resp;
+        let verifiedRefIdx = probeRes.refererIndex;
+
+        // Server rejected Range with 416 -> retry once without Range header
+        if (resp.status === 416) {
+          try { if (resp.body && resp.body.cancel) await resp.body.cancel(); } catch (_) { /* ignore */ }
+          probeRes = await fetchWithRefererFallback(primaryUrl, referers, downloadId, null, signal, verifiedRefIdx);
+          resp = probeRes.resp;
+          verifiedRefIdx = probeRes.refererIndex;
+        }
+
         const ct = (resp.headers.get('content-type') || '').toLowerCase();
         if (isInvalidMediaContentType(ct)) throw new Error('服务器返回了非媒体内容');
-        const res = await streamResponseIntoSink(resp, url, referers, downloadId, sink, maxRamBytes, onProgress, signal);
-        if (res.loaded === 0) throw new Error('下载内容为空');
-        const finalized = await sink.finalize(ct && !ct.includes('octet-stream') ? ct.split(';')[0] : 'video/mp4');
-        return { finalized: finalized, url: url, ct: ct };
+        const mime = ct && !ct.includes('octet-stream') ? ct.split(';')[0] : 'video/mp4';
+
+        // Path A: server returned 200 (ignores Range) -> stream directly into tiered sink
+        if (resp.status === 200) {
+          const cl = parseInt(resp.headers.get('content-length'), 10) || 0;
+          sink = await createTieredSink(tempName, { expectedSize: cl, maxRamBytes: maxRamBytes });
+          const res = await streamSingleResponseIntoSink(
+            resp,
+            sink,
+            maxRamBytes,
+            function (delta, loaded, total) {
+              if (onProgress) onProgress(delta, loaded, total);
+            },
+            signal
+          );
+          if (res.loaded === 0) throw new Error('下载内容为空');
+          const fin = await sink.finalize(mime);
+          sink = null;
+          return { finalized: fin, url: primaryUrl, ct: ct };
+        }
+
+        // Path B: server returned 206 Partial Content
+        const totalSize = parseContentRangeTotal(resp.headers.get('content-range'));
+        const probeBuf = new Uint8Array(await resp.arrayBuffer());
+        const probeLen = probeBuf.byteLength;
+        if (probeLen === 0 && totalSize === 0) throw new Error('下载内容为空');
+
+        sink = await createTieredSink(tempName, {
+          expectedSize: totalSize || probeLen,
+          maxRamBytes: maxRamBytes
+        });
+        await sink.writeAt(0, probeBuf);
+        let loaded = probeLen;
+        if (onProgress) onProgress(probeLen, loaded, totalSize || loaded);
+
+        if (!totalSize || loaded >= totalSize) {
+          const fin = await sink.finalize(mime);
+          sink = null;
+          return { finalized: fin, url: primaryUrl, ct: ct };
+        }
+
+        // Build ordered URL list starting with the working primary URL
+        const orderedUrls = [primaryUrl].concat(urls.filter(function (u) { return u !== primaryUrl; }));
+
+        if (totalSize < MULTI_RANGE_MIN_BYTES) {
+          await fetchRangeSliceIntoSink(
+            orderedUrls,
+            referers,
+            verifiedRefIdx,
+            downloadId,
+            sink,
+            { idx: 0, start: loaded, end: totalSize - 1 },
+            totalSize,
+            function (delta) {
+              loaded += delta;
+              if (onProgress) onProgress(delta, loaded, totalSize);
+            },
+            signal
+          );
+        } else {
+          const chunkSize = totalSize > RANGE_CHUNK_LARGE_THRESHOLD ? RANGE_CHUNK_LARGE : RANGE_CHUNK_SMALL;
+          const slices = [];
+          let sliceIdx = 0;
+          for (let pos = loaded; pos < totalSize; pos += chunkSize) {
+            slices.push({
+              idx: sliceIdx++,
+              start: pos,
+              end: Math.min(pos + chunkSize - 1, totalSize - 1)
+            });
+          }
+
+          const workerCount = Math.min(
+            slices.length,
+            maxWorkersOverride || (totalSize >= 24 * 1024 * 1024 ? 6 : 4)
+          );
+          let nextSlice = 0;
+          let fatalErr = null;
+          const rangeCtrl = new AbortController();
+          const onParentAbort = function () { rangeCtrl.abort(); };
+          if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+
+          try {
+            const runWorker = async function () {
+              while (!fatalErr && nextSlice < slices.length) {
+                const slice = slices[nextSlice++];
+                try {
+                  await fetchRangeSliceIntoSink(
+                    orderedUrls,
+                    referers,
+                    verifiedRefIdx,
+                    downloadId,
+                    sink,
+                    slice,
+                    totalSize,
+                    function (delta) {
+                      loaded += delta;
+                      if (onProgress) onProgress(delta, loaded, totalSize);
+                    },
+                    rangeCtrl.signal
+                  );
+                } catch (err) {
+                  if (!fatalErr) {
+                    fatalErr = err;
+                    rangeCtrl.abort();
+                  }
+                  throw err;
+                }
+              }
+            };
+            const workers = [];
+            for (let w = 0; w < workerCount; w++) workers.push(runWorker());
+            await Promise.all(workers);
+          } finally {
+            if (signal) signal.removeEventListener('abort', onParentAbort);
+          }
+        }
+
+        const fin = await sink.finalize(mime);
+        sink = null;
+        return { finalized: fin, url: primaryUrl, ct: ct };
       } catch (err) {
-        await sink.abort();
+        if (sink) {
+          await sink.abort();
+          sink = null;
+        }
+        if (signal && signal.aborted) throw createCancelledError();
         if (err && (err.tooLarge || isQuotaError(err))) throw err;
         lastErr = err;
       }
@@ -408,10 +1073,11 @@
   }
 
   // =========================================================================
-  // DASH Lossless MP4 Remuxing (OPFS streaming or RAM fallback)
+  // DASH Lossless MP4 Remuxing (Parallel video+audio + tiered RAM/OPFS)
   // =========================================================================
-  async function downloadDashMux(ctx) {
+  async function downloadDashMux(ctx, ctrl) {
     const { downloadId, itemId, tabId, url, videoFallbackUrls, audioUrl, audioFallbackUrls, referers, filename } = ctx;
+    const signal = ctrl.signal;
     const muxer = globalThis.VideoAssistantMp4Muxer;
     if (!muxer || typeof muxer.muxFmp4Tracks !== 'function') {
       throw new Error('MP4 合成引擎未加载');
@@ -420,10 +1086,11 @@
       throw new Error('缺少伴音轨地址，请刷新页面后重新播放');
     }
 
+    const speedTracker = createSpeedTracker();
     let lastReportTs = 0;
-    const report = function (percent, loaded, total, message, force) {
+    const report = function (percent, loaded, total, speed, message, force) {
       const now = Date.now();
-      if (!force && now - lastReportTs < 180) return;
+      if (!force && now - lastReportTs < PROGRESS_THROTTLE_MS) return;
       lastReportTs = now;
       sendBg({
         action: ACTIONS.OFFSCREEN_PROGRESS || 'OFFSCREEN_PROGRESS',
@@ -433,6 +1100,7 @@
         percent: percent,
         loaded: loaded,
         total: total,
+        speed: speed || 0,
         message: message
       });
     };
@@ -446,50 +1114,73 @@
     let aFile = null;
     let outSink = null;
 
+    let vLoaded = 0;
+    let vTotal = 0;
+    let aLoaded = 0;
+    let aTotal = 0;
+
+    const emitCombinedProgress = function (delta) {
+      if (delta > 0) speedTracker.add(delta);
+      const sumLoaded = vLoaded + aLoaded;
+      const sumTotal = (vTotal > 0 && aTotal > 0) ? (vTotal + aTotal) : 0;
+      const pct = sumTotal > 0
+        ? Math.min(86, Math.round((sumLoaded / sumTotal) * 86))
+        : (vTotal > 0 ? Math.min(72, Math.round((vLoaded / vTotal) * 72)) : 30);
+      const bps = speedTracker.getSpeed();
+      const spText = formatSpeed(bps);
+      const msg = (sumTotal > 0 ? ('音画并行 ' + Math.round((sumLoaded / sumTotal) * 100) + '%') : '音画并行下载中') +
+        (spText ? ' · ' + spText : '');
+      report(pct, sumLoaded, sumTotal, bps, msg, false);
+    };
+
     try {
-      report(2, 0, 0, '准备下载视频轨...', true);
-      const vRes = await downloadUrlsToSink(
-        videoUrls,
-        referers,
-        downloadId,
-        vTempName,
-        MAX_RAM_DASH_BYTES,
-        function (loaded, total) {
-          const pct = total > 0 ? Math.min(68, Math.round((loaded / total) * 68)) : 28;
-          report(pct, loaded, total, '下载视频轨 ' + (total > 0 ? Math.round((loaded / total) * 100) + '%' : ''), false);
-        }
-      );
-      vFile = vRes.finalized;
+      report(2, 0, 0, 0, '并行下载音视频轨...', true);
 
-      report(68, vFile.size, 0, '正在下载音频轨...', true);
-      const maxAudioRam = vFile.isOpfs ? 0 : Math.max(20 * 1024 * 1024, MAX_RAM_DASH_BYTES - vFile.size);
-      const aRes = await downloadUrlsToSink(
-        audioUrls,
-        referers,
-        downloadId,
-        aTempName,
-        maxAudioRam,
-        function (loaded, total) {
-          const pct = total > 0 ? 68 + Math.min(18, Math.round((loaded / total) * 18)) : 78;
-          report(pct, vFile.size + loaded, 0, '下载音频轨 ' + (total > 0 ? Math.round((loaded / total) * 100) + '%' : ''), false);
-        }
-      );
-      aFile = aRes.finalized;
+      const results = await Promise.all([
+        downloadUrlsFast(videoUrls, referers, downloadId, vTempName, {
+          maxRamBytes: MAX_RAM_DASH_BYTES,
+          signal: signal,
+          onProgress: function (delta, loaded, total) {
+            vLoaded = loaded;
+            if (total > 0) vTotal = total;
+            emitCombinedProgress(delta);
+          }
+        }),
+        downloadUrlsFast(audioUrls, referers, downloadId, aTempName, {
+          maxRamBytes: Math.floor(MAX_RAM_DASH_BYTES / 2),
+          maxWorkers: 2,
+          signal: signal,
+          onProgress: function (delta, loaded, total) {
+            aLoaded = loaded;
+            if (total > 0) aTotal = total;
+            emitCombinedProgress(delta);
+          }
+        })
+      ]);
 
-      report(88, vFile.size + aFile.size, vFile.size + aFile.size, '正在流式无损合成 MP4...', true);
+      if (isControllerCancelled(ctrl)) throw createCancelledError();
+      vFile = results[0].finalized;
+      aFile = results[1].finalized;
+
+      report(88, vFile.size + aFile.size, vFile.size + aFile.size, 0, '正在无损合成 MP4...', true);
 
       let finalBlob;
       let finalOpfsName = '';
-      if (vFile.isOpfs && aFile.isOpfs && typeof muxer.muxFmp4BlobsToWritable === 'function') {
-        outSink = await createTempSink(outTempName, 0, true);
-        if (outSink.isOpfs) {
+      if (!vFile.isOpfs && !aFile.isOpfs) {
+        // Fast path: both tracks already in RAM -> zero OPFS I/O during remux
+        const videoU8 = new Uint8Array(await vFile.blob.arrayBuffer());
+        const audioU8 = new Uint8Array(await aFile.blob.arrayBuffer());
+        finalBlob = muxer.muxFmp4Tracks(videoU8, audioU8);
+      } else if (typeof muxer.muxFmp4BlobsToWritable === 'function') {
+        outSink = await createOpfsWritableSink(outTempName, true);
+        if (outSink && outSink.isOpfs) {
           await muxer.muxFmp4BlobsToWritable(
             vFile.blob,
             aFile.blob,
             outSink.writable,
             function (written, total) {
               const pct = total > 0 ? 88 + Math.min(10, Math.round((written / total) * 10)) : 94;
-              report(pct, written, total, '正在无损合成 MP4 ' + (total > 0 ? Math.round((written / total) * 100) + '%' : ''), false);
+              report(pct, written, total, 0, '正在无损合成 MP4 ' + (total > 0 ? Math.round((written / total) * 100) + '%' : ''), false);
             }
           );
           const outFin = await outSink.finalize('video/mp4');
@@ -505,12 +1196,17 @@
         finalBlob = muxer.muxFmp4Tracks(videoU8, audioU8);
       }
 
+      if (isControllerCancelled(ctrl)) {
+        if (finalOpfsName) await deleteOpfsFile(finalOpfsName);
+        throw createCancelledError();
+      }
+
       const outFilename = swapExtension(filename, '.mp4');
       const blobUrl = URL.createObjectURL(finalBlob);
       blobRegistry.set(blobUrl, { downloadId: downloadId, opfsFileName: finalOpfsName });
       if (finalOpfsName) activeTempFiles.delete(finalOpfsName);
 
-      report(99, finalBlob.size, finalBlob.size, '正在保存 MP4...', true);
+      report(99, finalBlob.size, finalBlob.size, 0, '正在保存 MP4...', true);
       sendBg({
         action: ACTIONS.OFFSCREEN_BLOB_READY || 'OFFSCREEN_BLOB_READY',
         downloadId: downloadId,
@@ -522,7 +1218,7 @@
       });
     } catch (err) {
       if (outSink) await outSink.abort();
-      // Bug #10 fix: never expose raw 'TOO_LARGE' English error code
+      if (isControllerCancelled(ctrl) || isAbortError(err)) throw createCancelledError();
       throw new Error(formatStorageError(err, '音视频合成失败'));
     } finally {
       if (vFile && vFile.opfsFileName) await deleteOpfsFile(vFile.opfsFileName);
@@ -531,19 +1227,23 @@
   }
 
   // =========================================================================
-  // Progressive Video (OPFS streaming) & Original Images (multi-chunk sniff)
+  // Progressive Video (Adaptive Multi-Range + Tiered Sink) & Original Images
   // =========================================================================
-  async function downloadProgressive(ctx) {
+  async function downloadProgressive(ctx, ctrl) {
     const { downloadId, itemId, tabId, url, fallbackUrls, mediaType, referers, filename, convertWebpToPng } = ctx;
+    const signal = ctrl.signal;
     const isImage = mediaType === 'image';
     const candidates = uniqueUrls(url, fallbackUrls);
+    const speedTracker = createSpeedTracker();
     let lastReportTs = 0;
 
-    const reportProgress = function (loaded, total, message, force) {
+    const reportProgress = function (loaded, total, speed, message, force) {
       const now = Date.now();
-      if (!force && now - lastReportTs < 200) return;
+      if (!force && now - lastReportTs < PROGRESS_THROTTLE_MS) return;
       lastReportTs = now;
       const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+      const spText = formatSpeed(speed);
+      const defaultMsg = (total > 0 ? ('下载中 ' + percent + '%') : '下载中...') + (spText ? ' · ' + spText : '');
       sendBg({
         action: ACTIONS.OFFSCREEN_PROGRESS || 'OFFSCREEN_PROGRESS',
         downloadId: downloadId,
@@ -552,83 +1252,31 @@
         percent: percent,
         loaded: loaded,
         total: total,
-        message: message || (total > 0 ? ('下载中 ' + percent + '%') : '下载中...')
+        speed: speed || 0,
+        message: message || defaultMsg
       });
     };
 
-    let lastErr = null;
-    for (let i = 0; i < candidates.length; i++) {
-      const candUrl = candidates[i];
+    if (!isImage) {
       try {
-        if (isImage) {
-          const resp = await fetchWithRefererFallback(candUrl, referers, downloadId);
-          const ct = (resp.headers.get('content-type') || '').toLowerCase();
-          if (isInvalidMediaContentType(ct)) throw new Error('服务器返回了非媒体内容');
-
-          const chunks = [];
-          const sink = {
-            isOpfs: false,
-            write: async function (u8) { chunks.push(u8); }
-          };
-          const res = await streamResponseIntoSink(
-            resp, candUrl, referers, downloadId, sink, MAX_RAM_BLOB_BYTES,
-            function (loaded, total) { reportProgress(loaded, total, null, false); }
-          );
-          if (res.loaded === 0) throw new Error('下载到的文件为空');
-
-          // Bug #11b fix: inspect leading 12 bytes across chunk boundaries
-          const headBytes = readHeadBytes(chunks, 12);
-          const sniffMime = detectImageMimeFromBytes(headBytes);
-          const actualMime = sniffMime || (ct.startsWith('image/') ? ct.split(';')[0] : '');
-          if (!actualMime) throw new Error('返回的不是有效图片文件');
-
-          let finalFilename = filename;
-          let finalBlob;
-          const rawBlob = new Blob(chunks, { type: actualMime });
-          if (actualMime === 'image/webp' && convertWebpToPng !== false) {
-            try {
-              finalBlob = await convertWebpBlobToPng(rawBlob);
-              finalFilename = swapExtension(filename, '.png');
-            } catch (err) {
-              if (S) S.debugLog('offscreen', 'WebP->PNG fallback to WebP', err);
-              finalBlob = rawBlob;
-              finalFilename = swapExtension(filename, '.webp');
-            }
-          } else {
-            finalBlob = rawBlob;
-            finalFilename = swapExtension(filename, mimeToImageExt(actualMime));
-          }
-
-          const blobUrl = URL.createObjectURL(finalBlob);
-          blobRegistry.set(blobUrl, { downloadId: downloadId, opfsFileName: '' });
-          reportProgress(res.loaded, res.totalSize || res.loaded, '正在保存文件...', true);
-          sendBg({
-            action: ACTIONS.OFFSCREEN_BLOB_READY || 'OFFSCREEN_BLOB_READY',
-            downloadId: downloadId,
-            itemId: itemId,
-            tabId: tabId,
-            blobUrl: blobUrl,
-            opfsFileName: '',
-            filename: finalFilename
-          });
-          return;
-        }
-
-        // Video: stream directly to OPFS temp file (no 250 MB cap when OPFS active)
         const tempName = downloadId + '_p.mp4';
-        const res = await downloadUrlsToSink(
-          [candUrl],
-          referers,
-          downloadId,
-          tempName,
-          MAX_RAM_BLOB_BYTES,
-          function (loaded, total) { reportProgress(loaded, total, null, false); }
-        );
+        const res = await downloadUrlsFast(candidates, referers, downloadId, tempName, {
+          maxRamBytes: MAX_RAM_BLOB_BYTES,
+          signal: signal,
+          onProgress: function (delta, loaded, total) {
+            if (delta > 0) speedTracker.add(delta);
+            reportProgress(loaded, total, speedTracker.getSpeed(), null, false);
+          }
+        });
+        if (isControllerCancelled(ctrl)) {
+          if (res.finalized.opfsFileName) await deleteOpfsFile(res.finalized.opfsFileName);
+          throw createCancelledError();
+        }
         const fin = res.finalized;
         const blobUrl = URL.createObjectURL(fin.blob);
         blobRegistry.set(blobUrl, { downloadId: downloadId, opfsFileName: fin.opfsFileName });
         if (fin.opfsFileName) activeTempFiles.delete(fin.opfsFileName);
-        reportProgress(fin.size, fin.size, '正在保存文件...', true);
+        reportProgress(fin.size, fin.size, 0, '正在保存文件...', true);
         sendBg({
           action: ACTIONS.OFFSCREEN_BLOB_READY || 'OFFSCREEN_BLOB_READY',
           downloadId: downloadId,
@@ -640,6 +1288,92 @@
         });
         return;
       } catch (err) {
+        if (isControllerCancelled(ctrl) || isAbortError(err)) throw createCancelledError();
+        if (err && err.tooLarge) {
+          sendBg({
+            action: ACTIONS.OFFSCREEN_FALLBACK_DIRECT || 'OFFSCREEN_FALLBACK_DIRECT',
+            downloadId: downloadId,
+            itemId: itemId,
+            tabId: tabId,
+            url: candidates[0],
+            filename: filename
+          });
+          return;
+        }
+        if (isQuotaError(err)) {
+          throw new Error(formatStorageError(err));
+        }
+        throw new Error(
+          '下载失败（' + ((err && err.message) || '未知错误') + '），链接可能已过期，请重新打开或播放后再试'
+        );
+      }
+    }
+
+    // Images: simple single GET with magic-byte sniffing and optional WebP -> PNG
+    let lastErr = null;
+    for (let i = 0; i < candidates.length; i++) {
+      if (signal && signal.aborted) throw createCancelledError();
+      const candUrl = candidates[i];
+      try {
+        const fetched = await fetchWithRefererFallback(candUrl, referers, downloadId, null, signal, 0);
+        const resp = fetched.resp;
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (isInvalidMediaContentType(ct)) throw new Error('服务器返回了非媒体内容');
+
+        const chunks = [];
+        const sink = {
+          isOpfs: false,
+          write: async function (u8) { chunks.push(u8); }
+        };
+        const res = await streamSingleResponseIntoSink(
+          resp,
+          sink,
+          MAX_RAM_BLOB_BYTES,
+          function (delta, loaded, total) {
+            if (delta > 0) speedTracker.add(delta);
+            reportProgress(loaded, total, speedTracker.getSpeed(), null, false);
+          },
+          signal
+        );
+        if (res.loaded === 0) throw new Error('下载到的文件为空');
+
+        const headBytes = readHeadBytes(chunks, 12);
+        const sniffMime = detectImageMimeFromBytes(headBytes);
+        const actualMime = sniffMime || (ct.startsWith('image/') ? ct.split(';')[0] : '');
+        if (!actualMime) throw new Error('返回的不是有效图片文件');
+
+        let finalFilename = filename;
+        let finalBlob;
+        const rawBlob = new Blob(chunks, { type: actualMime });
+        if (actualMime === 'image/webp' && convertWebpToPng !== false) {
+          try {
+            finalBlob = await convertWebpBlobToPng(rawBlob);
+            finalFilename = swapExtension(filename, '.png');
+          } catch (err) {
+            if (S) S.debugLog('offscreen', 'WebP->PNG fallback to WebP', err);
+            finalBlob = rawBlob;
+            finalFilename = swapExtension(filename, '.webp');
+          }
+        } else {
+          finalBlob = rawBlob;
+          finalFilename = swapExtension(filename, mimeToImageExt(actualMime));
+        }
+
+        const blobUrl = URL.createObjectURL(finalBlob);
+        blobRegistry.set(blobUrl, { downloadId: downloadId, opfsFileName: '' });
+        reportProgress(res.loaded, res.totalSize || res.loaded, 0, '正在保存文件...', true);
+        sendBg({
+          action: ACTIONS.OFFSCREEN_BLOB_READY || 'OFFSCREEN_BLOB_READY',
+          downloadId: downloadId,
+          itemId: itemId,
+          tabId: tabId,
+          blobUrl: blobUrl,
+          opfsFileName: '',
+          filename: finalFilename
+        });
+        return;
+      } catch (err) {
+        if (isControllerCancelled(ctrl) || isAbortError(err)) throw createCancelledError();
         if (err && err.tooLarge) {
           sendBg({
             action: ACTIONS.OFFSCREEN_FALLBACK_DIRECT || 'OFFSCREEN_FALLBACK_DIRECT',
@@ -651,9 +1385,7 @@
           });
           return;
         }
-        if (isQuotaError(err)) {
-          throw new Error(formatStorageError(err));
-        }
+        if (isQuotaError(err)) throw new Error(formatStorageError(err));
         lastErr = err;
       }
     }
@@ -664,7 +1396,7 @@
   }
 
   // =========================================================================
-  // HLS / M3U8 Parser & AES-128 Merger (OPFS ordered flush + AbortController)
+  // HLS / M3U8 Parser & AES-128 Merger (8x concurrency + non-blocking flush)
   // =========================================================================
   function parseAttrs(line) {
     const attrs = {};
@@ -695,7 +1427,6 @@
     return iv;
   }
 
-  // '<length>[@<offset>]'; without an offset the range continues after the previous one
   function parseByteRange(text, prevEnd) {
     const m = String(text || '').trim().match(/^(\d+)(?:@(\d+))?/);
     if (!m) return null;
@@ -712,7 +1443,6 @@
     const r = await fetch(url, opts);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.arrayBuffer();
-    // Servers that ignore Range reply 200 with the full file
     return range && r.status !== 206 ? data.slice(range.start, range.end) : data;
   }
 
@@ -734,8 +1464,8 @@
         }
       }
       if (!bestUrl) throw new Error('M3U8 主播放列表解析失败');
-      const subResp = await fetchWithRefererFallback(bestUrl, referers, downloadId, null, signal);
-      const subText = await subResp.text();
+      const subRes = await fetchWithRefererFallback(bestUrl, referers, downloadId, null, signal, 0);
+      const subText = await subRes.resp.text();
       return parseM3u8Playlist(subText, bestUrl, referers, downloadId, signal);
     }
 
@@ -744,7 +1474,7 @@
     let mapUrl = null;
     let mapRange = null;
     let pendingRange = '';
-    const rangeEnds = new Map(); // url -> end of its previous byte range
+    const rangeEnds = new Map();
     const segments = [];
 
     for (let i = 0; i < lines.length; i++) {
@@ -790,14 +1520,12 @@
     return { segments: segments, mapUrl: mapUrl, mapRange: mapRange };
   }
 
-  async function downloadHls(ctx) {
+  async function downloadHls(ctx, ctrl) {
     const { downloadId, itemId, tabId, url, referers, filename } = ctx;
-    // Bug #11c fix: AbortController cancels all sibling workers immediately on failure/limit
-    const abortController = new AbortController();
-    const signal = abortController.signal;
+    const signal = ctrl.signal;
 
-    const plResp = await fetchWithRefererFallback(url, referers, downloadId, null, signal);
-    const plText = await plResp.text();
+    const plRes = await fetchWithRefererFallback(url, referers, downloadId, null, signal, 0);
+    const plText = await plRes.resp.text();
     const parsed = await parseM3u8Playlist(plText, url, referers, downloadId, signal);
     if (!parsed.segments.length) throw new Error('未在 M3U8 中找到可下载的视频分片');
 
@@ -805,30 +1533,41 @@
     const outExt = isFmp4 ? '.mp4' : '.ts';
     const outMime = isFmp4 ? 'video/mp4' : 'video/mp2t';
     const outFilename = swapExtension(filename, outExt);
-    const sink = await createTempSink(downloadId + '_hls' + outExt, MAX_RAM_BLOB_BYTES, true);
+    const sink = await createTieredSink(downloadId + '_hls' + outExt, { maxRamBytes: MAX_RAM_BLOB_BYTES });
+    const speedTracker = createSpeedTracker();
+    let lastReportTs = 0;
 
+    // Cache in-flight Promise so concurrent workers share a single AES-128 key fetch
     const keyCache = new Map();
-    const getCryptoKey = async function (uri) {
+    const getCryptoKey = function (uri) {
       if (keyCache.has(uri)) return keyCache.get(uri);
-      const r = await fetch(uri, { credentials: 'include', signal: signal });
-      if (!r.ok) throw new Error('无法获取 M3U8 解密密钥');
-      const rawKey = await r.arrayBuffer();
-      const cryptoKey = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-CBC' }, false, ['decrypt']);
-      keyCache.set(uri, cryptoKey);
-      return cryptoKey;
+      const p = (async function () {
+        const r = await fetch(uri, { credentials: 'include', signal: signal });
+        if (!r.ok) throw new Error('无法获取 M3U8 解密密钥');
+        const rawKey = await r.arrayBuffer();
+        return crypto.subtle.importKey('raw', rawKey, { name: 'AES-CBC' }, false, ['decrypt']);
+      })().catch(function (err) {
+        keyCache.delete(uri);
+        throw err;
+      });
+      keyCache.set(uri, p);
+      return p;
     };
 
     try {
       let totalBytes = 0;
       if (parsed.mapUrl) {
         const initBuf = new Uint8Array(await fetchHlsBytes(parsed.mapUrl, parsed.mapRange, signal));
+        const initLen = initBuf.byteLength;
         await sink.write(initBuf);
-        totalBytes += initBuf.byteLength;
+        totalBytes += initLen;
+        speedTracker.add(initLen);
       }
 
       const readySegments = new Map();
       let nextFlushIdx = 0;
       let flushChain = Promise.resolve();
+      let flushError = null;
       let completed = 0;
       let nextIdx = 0;
       let fatalErr = null;
@@ -841,6 +1580,12 @@
             nextFlushIdx++;
             if (buf) await sink.write(buf);
           }
+        }).catch(function (err) {
+          flushError = err;
+          if (!fatalErr) {
+            fatalErr = err;
+            ctrl.abort();
+          }
         });
         return flushChain;
       };
@@ -851,7 +1596,7 @@
         }
         let lastErr = null;
         for (let attempt = 0; attempt < HLS_MAX_RETRIES; attempt++) {
-          if (signal.aborted) throw fatalErr || new Error('下载已中止');
+          if (signal.aborted) throw fatalErr || createCancelledError();
           try {
             let data = await fetchHlsBytes(seg.url, seg.range, signal);
             if (seg.key && seg.key.method === 'AES-128') {
@@ -863,7 +1608,7 @@
           } catch (err) {
             if (signal.aborted) throw fatalErr || err;
             lastErr = err;
-            await new Promise(function (resolve) { setTimeout(resolve, 300 * (attempt + 1)); });
+            await new Promise(function (resolve) { setTimeout(resolve, 250 * (attempt + 1)); });
           }
         }
         throw lastErr || new Error('分片下载失败');
@@ -876,27 +1621,36 @@
             const buf = await fetchSegmentWithRetry(parsed.segments[idx]);
             if (fatalErr) return;
             totalBytes += buf.byteLength;
-            if (!sink.isOpfs && totalBytes > MAX_RAM_BLOB_BYTES) {
-              throw new Error('视频流超过 250MB 内存合并上限，请使用底部录制保存');
-            }
+            speedTracker.add(buf.byteLength);
             readySegments.set(idx, buf);
-            await scheduleOrderedFlush();
+            scheduleOrderedFlush();
+            if (readySegments.size >= HLS_FLUSH_BACKPRESSURE) {
+              await flushChain;
+              if (flushError) throw flushError;
+            }
             completed++;
-            const percent = Math.min(99, Math.round((completed / parsed.segments.length) * 100));
-            sendBg({
-              action: ACTIONS.OFFSCREEN_PROGRESS || 'OFFSCREEN_PROGRESS',
-              downloadId: downloadId,
-              itemId: itemId,
-              tabId: tabId,
-              percent: percent,
-              loaded: totalBytes,
-              total: 0,
-              message: '分片 ' + completed + '/' + parsed.segments.length
-            });
+            const now = Date.now();
+            if (completed === parsed.segments.length || now - lastReportTs >= PROGRESS_THROTTLE_MS) {
+              lastReportTs = now;
+              const percent = Math.min(99, Math.round((completed / parsed.segments.length) * 100));
+              const bps = speedTracker.getSpeed();
+              const spText = formatSpeed(bps);
+              sendBg({
+                action: ACTIONS.OFFSCREEN_PROGRESS || 'OFFSCREEN_PROGRESS',
+                downloadId: downloadId,
+                itemId: itemId,
+                tabId: tabId,
+                percent: percent,
+                loaded: totalBytes,
+                total: 0,
+                speed: bps,
+                message: '分片 ' + completed + '/' + parsed.segments.length + (spText ? ' · ' + spText : '')
+              });
+            }
           } catch (err) {
             if (!fatalErr) {
               fatalErr = err;
-              abortController.abort();
+              ctrl.abort();
             }
             throw err;
           }
@@ -909,6 +1663,8 @@
       }
       await Promise.all(workers);
       await flushChain;
+      if (flushError) throw flushError;
+      if (isControllerCancelled(ctrl)) throw createCancelledError();
 
       const fin = await sink.finalize(outMime);
       const blobUrl = URL.createObjectURL(fin.blob);
@@ -925,8 +1681,9 @@
         filename: outFilename
       });
     } catch (err) {
-      abortController.abort();
+      ctrl.abort();
       await sink.abort();
+      if (isControllerCancelled(ctrl) || isAbortError(err)) throw createCancelledError();
       throw new Error(formatStorageError(err, 'M3U8 下载失败'));
     }
   }
@@ -956,14 +1713,33 @@
       return true;
     }
 
+    if (msg.action === (ACTIONS.OFFSCREEN_CANCEL || 'OFFSCREEN_CANCEL')) {
+      const ctrl = msg.downloadId ? activeDownloadControllers.get(msg.downloadId) : null;
+      if (ctrl) {
+        ctrl.cancelled = true;
+        ctrl.abort();
+      }
+      sendResponse({ ok: true, found: !!ctrl });
+      return false;
+    }
+
     if (msg.action === (ACTIONS.OFFSCREEN_DOWNLOAD || 'OFFSCREEN_DOWNLOAD')) {
       sendResponse({ ok: true });
+      const downloadId = msg.downloadId || ('dl_' + Date.now());
+      const ctrl = new AbortController();
+      ctrl.cancelled = false;
+      activeDownloadControllers.set(downloadId, ctrl);
+      if (Array.isArray(msg.referers) && msg.referers.length > 0) {
+        activeRefererByDownload.set(downloadId, msg.referers[0] || '');
+      }
+
       let runner;
-      if (msg.mediaType === 'dash') runner = downloadDashMux(msg);
-      else if (msg.mediaType === 'm3u8') runner = downloadHls(msg);
-      else runner = downloadProgressive(msg);
+      if (msg.mediaType === 'dash') runner = downloadDashMux(msg, ctrl);
+      else if (msg.mediaType === 'm3u8') runner = downloadHls(msg, ctrl);
+      else runner = downloadProgressive(msg, ctrl);
 
       runner.catch(function (err) {
+        if (isControllerCancelled(ctrl)) return;
         sendBg({
           action: ACTIONS.OFFSCREEN_ERROR || 'OFFSCREEN_ERROR',
           downloadId: msg.downloadId,
@@ -971,6 +1747,9 @@
           tabId: msg.tabId,
           message: formatStorageError(err, '下载出错')
         });
+      }).finally(function () {
+        activeDownloadControllers.delete(downloadId);
+        activeRefererByDownload.delete(downloadId);
       });
       return false;
     }

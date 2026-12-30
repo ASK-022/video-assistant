@@ -10,6 +10,7 @@
 
   const PILL_HIDE_GRACE_MS = 280;
   const DRAWER_RENDER_INTERVAL_MS = 300;
+  const drawerRowMap = new Map();
   let drawerSearch = '';
   let drawerFilter = 'all'; // 'all' | 'video' | 'image'
   let drawerRenderTimer = null;
@@ -331,6 +332,7 @@
         word-break: break-all;
       }
       .d-meta { font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .d-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
       .d-btn {
         border: none;
         border-radius: 6px;
@@ -344,6 +346,22 @@
         white-space: nowrap;
       }
       .d-btn:hover { background: #22d3ee; }
+      .d-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+      .d-btn.done { background: #10b981; color: #031d15; }
+      .d-cancel {
+        border: 1px solid rgba(244, 63, 94, 0.45);
+        border-radius: 6px;
+        background: rgba(244, 63, 94, 0.14);
+        color: #fecdd3;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 5px 7px;
+        cursor: pointer;
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+      .d-cancel:hover { background: rgba(244, 63, 94, 0.28); color: #fff; }
+      .d-cancel[hidden] { display: none; }
       .d-empty { text-align: center; color: #94a3b8; font-size: 12px; padding: 20px 10px; }
     `;
     shadowRoot.appendChild(style);
@@ -808,6 +826,44 @@
     });
   }
 
+  function applyDrawerRowProgress(entry, prog) {
+    if (!entry) return;
+    const status = prog && prog.status;
+    const isDownloading = status === 'downloading';
+    entry.btn.disabled = isDownloading;
+    entry.btn.className = 'd-btn' + (status === 'complete' ? ' done' : '');
+    if (isDownloading) {
+      entry.btn.textContent = (prog.percent || 0) + '%';
+    } else if (status === 'complete') {
+      entry.btn.textContent = '已保存';
+    } else if (status === 'error') {
+      entry.btn.textContent = '重试';
+    } else {
+      entry.btn.textContent = entry.defaultLabel;
+    }
+    entry.cancelBtn.hidden = !isDownloading;
+    entry.cancelBtn.dataset.downloadId = (prog && prog.downloadId) || '';
+
+    if (isDownloading) {
+      const sp = prog.speed > 0 && S.formatSpeed ? S.formatSpeed(prog.speed) : '';
+      let txt = prog.message || ('下载中 ' + (prog.percent || 0) + '%');
+      if (sp && !/\/s/i.test(txt)) txt += ' · ' + sp;
+      entry.metaEl.textContent = txt;
+    } else if (status === 'error') {
+      entry.metaEl.textContent = prog.message || '下载失败';
+    } else if (status === 'cancelled') {
+      entry.metaEl.textContent = '已取消 · ' + entry.baseMeta;
+    } else {
+      entry.metaEl.textContent = entry.baseMeta;
+    }
+  }
+
+  function updateDrawerItemProgress(prog) {
+    if (!prog || !prog.itemId) return;
+    const entry = drawerRowMap.get(prog.itemId);
+    if (entry) applyDrawerRowProgress(entry, prog);
+  }
+
   function buildDrawerItemRow(item, isPinned) {
     const row = document.createElement('div');
     row.className = 'd-item' + (isPinned ? ' pinned' : '');
@@ -846,10 +902,24 @@
     if (item.codec) parts.push(item.codec);
     if (item.quality) parts.push(item.quality);
     if (item.size) parts.push(S.formatBytes(item.size));
-    meta.textContent = parts.join(' · ');
+    const baseMeta = parts.join(' · ');
+    meta.textContent = baseMeta;
 
     info.appendChild(title);
     info.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'd-actions';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'd-cancel';
+    cancelBtn.textContent = '取消';
+    cancelBtn.hidden = true;
+    cancelBtn.addEventListener('click', function () {
+      const dlId = cancelBtn.dataset.downloadId || '';
+      ctx.safeSendMessage({ action: ACTIONS.CANCEL_DOWNLOAD, downloadId: dlId, itemId: item.id });
+    });
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -857,16 +927,29 @@
     const defaultLabel = item.mediaType === 'dash' ? '合成下载' : (item.mediaType === 'image' ? '下原图' : '下载');
     btn.textContent = defaultLabel;
     btn.addEventListener('click', function () {
+      if (btn.disabled) return;
+      btn.disabled = true;
       btn.textContent = '开始...';
       ctx.safeSendMessage({ action: ACTIONS.DOWNLOAD_ITEM, itemId: item.id }, function (res) {
-        btn.textContent = res && res.ok ? '已加入' : '重试';
-        setTimeout(function () { btn.textContent = defaultLabel; }, 1800);
+        if (!res || !res.ok) {
+          btn.disabled = false;
+          btn.textContent = '重试';
+        }
       });
     });
 
+    actions.appendChild(cancelBtn);
+    actions.appendChild(btn);
+
     row.appendChild(thumb);
     row.appendChild(info);
-    row.appendChild(btn);
+    row.appendChild(actions);
+
+    const entry = { btn: btn, cancelBtn: cancelBtn, metaEl: meta, baseMeta: baseMeta, defaultLabel: defaultLabel };
+    drawerRowMap.set(item.id, entry);
+    if (ctx.progressByItemId && ctx.progressByItemId[item.id]) {
+      applyDrawerRowProgress(entry, ctx.progressByItemId[item.id]);
+    }
     return row;
   }
 
@@ -884,6 +967,7 @@
       drawerRenderTimer = null;
     }
     if (!drawerListEl) return;
+    drawerRowMap.clear();
     drawerListEl.textContent = '';
     const nonAudio = ctx.tabMediaCache.filter(function (it) { return it.mediaType !== 'audio'; });
     if (drawerTitleEl) drawerTitleEl.textContent = '视频助手 · 已捕获 ' + nonAudio.length;
@@ -997,5 +1081,6 @@
   ctx.setPillFeedback = setPillFeedback;
   ctx.renderDrawerList = renderDrawerList;
   ctx.scheduleDrawerRender = scheduleDrawerRender;
+  ctx.updateDrawerItemProgress = updateDrawerItemProgress;
   ctx.isDrawerOpen = function () { return drawerOpen; };
 })();

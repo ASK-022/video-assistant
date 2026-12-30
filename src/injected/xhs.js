@@ -4,6 +4,27 @@
   const core = window[Symbol.for('__va.injected.core__')];
   if (!core || !core.IS_XHS) return;
 
+  const MAX_NOTE_CACHE = 100;
+  const noteCache = new Map();
+  const notePage = new WeakMap();
+
+  function getXhsRouteNoteId() {
+    const m = (location.pathname || '').match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+    return m ? m[1] : '';
+  }
+
+  function cacheXhsNote(noteId, noteObj) {
+    if (!noteId || !noteObj || typeof noteObj !== 'object') return;
+    const id = String(noteId);
+    if (noteCache.has(id)) noteCache.delete(id);
+    noteCache.set(id, noteObj);
+    notePage.set(noteObj, location.pathname || '');
+    if (noteCache.size > MAX_NOTE_CACHE) {
+      const oldest = noteCache.keys().next().value;
+      if (oldest !== undefined) noteCache.delete(oldest);
+    }
+  }
+
   function extractXhsImageKeyLocal(rawUrl, traceId) {
     if (typeof rawUrl === 'string' && rawUrl) {
       const clean = core.upgradeHttps(rawUrl);
@@ -213,6 +234,10 @@
 
     if (!emitMedia) return;
 
+    if (noteId && (note.video || (Array.isArray(imageList) && imageList.length > 0))) {
+      cacheXhsNote(noteId, note);
+    }
+
     if (note.video && typeof note.video === 'object') {
       const streams = pickXhsBestStreams(note.video);
       if (streams.bestH264 && streams.bestH264.url) {
@@ -222,6 +247,7 @@
           fallbackUrls: s.fallbackUrls || [],
           altUrl: streams.bestAlt ? streams.bestAlt.url : '',
           altCodec: streams.bestAlt ? streams.bestAlt.codec : '',
+          altFallbackUrls: streams.bestAlt ? (streams.bestAlt.fallbackUrls || []) : [],
           mediaType: core.M3U8_EXT_RE.test(s.url) ? 'm3u8' : 'video',
           codec: s.codec,
           quality: core.formatQualityLabel(s.width, s.height),
@@ -370,8 +396,23 @@
     return null;
   }
 
+  function reemitCachedXhs(forceEmit) {
+    const routeId = getXhsRouteNoteId();
+    const objs = routeId
+      ? [noteCache.get(routeId)].filter(Boolean)
+      : Array.from(noteCache.values()).filter(function (o) { return notePage.get(o) === (location.pathname || ''); }).slice(-30);
+    if (!objs.length) return;
+    const outMedia = [];
+    const outHints = [];
+    objs.forEach(function (n) { extractXhsNote(n, true, outMedia, outHints, ''); });
+    if (outHints.length) core.emitMetaHints(outHints);
+    if (outMedia.length) core.emitMediaBatch(outMedia, !!forceEmit);
+  }
+
   core.registerSite({
     id: 'xhs',
+    onRescan: function () { reemitCachedXhs(false); },
+    onRouteChanged: function () { reemitCachedXhs(true); },
     precheckUrl: function (u) {
       return /\/api\/sns\/web\//i.test(u);
     },

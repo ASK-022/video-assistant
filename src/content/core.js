@@ -42,6 +42,7 @@
     currentSettings: Object.assign({}, S.DEFAULT_SETTINGS),
     tabMediaCache: [],
     tabMediaVersion: 0,
+    progressByItemId: {},
     activeHoverVideo: null,
     activeVideoContext: null,
     hostEl: null,
@@ -60,6 +61,7 @@
     setPillFeedback: function () {},
     renderDrawerList: function () {},
     scheduleDrawerRender: function () {},
+    updateDrawerItemProgress: function () {},
     isDrawerOpen: function () { return false; }
   };
 
@@ -523,6 +525,12 @@
         ctx.tabMediaCache = res.items;
         ctx.tabMediaVersion++;
       }
+      if (res.activeDownloads && typeof res.activeDownloads === 'object') {
+        Object.keys(res.activeDownloads).forEach(function (dlId) {
+          const p = res.activeDownloads[dlId];
+          if (p && p.itemId) ctx.progressByItemId[p.itemId] = p;
+        });
+      }
       if (!S.shouldShowFloatingUi(location.href, ctx.currentSettings)) {
         ctx.removeFloatingUi();
         return;
@@ -682,10 +690,18 @@
       return false;
     }
     if (msg.action === ACTIONS.DOWNLOAD_PROGRESS) {
+      if (msg.itemId) {
+        ctx.progressByItemId[msg.itemId] = msg;
+        ctx.updateDrawerItemProgress(msg);
+      }
       if (msg.status === 'downloading') {
-        ctx.setPillFeedback(msg.message || ('下载中 ' + (msg.percent || 0) + '%'), '', 4000);
+        const sp = msg.speed > 0 && S.formatSpeed ? S.formatSpeed(msg.speed) : '';
+        const pillText = msg.message || ('下载中 ' + (msg.percent || 0) + '%' + (sp ? ' · ' + sp : ''));
+        ctx.setPillFeedback(pillText, '', 4000);
       } else if (msg.status === 'complete') {
         ctx.setPillFeedback('✓ 已保存', 'success', 2400);
+      } else if (msg.status === 'cancelled') {
+        ctx.setPillFeedback('已取消', '', 1600);
       } else if (msg.status === 'error') {
         ctx.setPillFeedback('下载失败', 'error', 2600);
       }

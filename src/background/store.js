@@ -65,15 +65,47 @@ function buildSessionSnapshot() {
   };
 }
 
+function pruneSessionMediaForQuota() {
+  const tabIds = Object.keys(state.tabMedia);
+  if (tabIds.length > 15) {
+    const scored = tabIds.map(function (tid) {
+      const list = state.tabMedia[tid] || [];
+      const latest = list.length ? (list[0].ts || 0) : 0;
+      return { tid: tid, latest: latest };
+    }).sort(function (a, b) { return b.latest - a.latest; });
+    for (let i = 15; i < scored.length; i++) {
+      delete state.tabMedia[scored[i].tid];
+    }
+  }
+  Object.keys(state.tabMedia).forEach(function (tid) {
+    if (Array.isArray(state.tabMedia[tid]) && state.tabMedia[tid].length > 50) {
+      state.tabMedia[tid].length = 50;
+    }
+  });
+}
+
+function safeSessionSet(payload, isFullSnapshot, retried) {
+  try {
+    const res = chrome.storage.session.set(payload);
+    if (res && typeof res.catch === 'function') {
+      res.catch(function (err) {
+        S.debugLog('store', 'storage.session.set failed', err);
+        if (!retried && isFullSnapshot) {
+          pruneSessionMediaForQuota();
+          safeSessionSet(buildSessionSnapshot(), true, true);
+        }
+      });
+    }
+  } catch (err) {
+    S.debugLog('store', 'storage.session.set threw', err);
+  }
+}
+
 export function schedulePersist() {
   if (persistTimer) return;
   persistTimer = setTimeout(function () {
     persistTimer = null;
-    try {
-      chrome.storage.session.set(buildSessionSnapshot());
-    } catch (err) {
-      S.debugLog('store', 'schedulePersist failed', err);
-    }
+    safeSessionSet(buildSessionSnapshot(), true, false);
   }, 1500);
 }
 
@@ -81,15 +113,11 @@ export function persistDownloadStateNow() {
   if (downloadPersistTimer) return;
   downloadPersistTimer = setTimeout(function () {
     downloadPersistTimer = null;
-    try {
-      chrome.storage.session.set({
-        chromeDownloadEntries: Array.from(state.chromeDownloadMap.entries()),
-        downloadRuleEntries: Array.from(state.downloadRuleMap.entries()),
-        batchQueue: state.batchQueue
-      });
-    } catch (err) {
-      S.debugLog('store', 'persistDownloadStateNow failed', err);
-    }
+    safeSessionSet({
+      chromeDownloadEntries: Array.from(state.chromeDownloadMap.entries()),
+      downloadRuleEntries: Array.from(state.downloadRuleMap.entries()),
+      batchQueue: state.batchQueue
+    }, false, false);
   }, 150);
 }
 
@@ -122,7 +150,14 @@ export function ensureHydrated() {
             state.downloadRuleMap = new Map(data.downloadRuleEntries);
             let maxRule = RULE_ID_MIN - 1;
             state.downloadRuleMap.forEach(function (v) {
-              if (v && v.ruleId > maxRule && v.ruleId <= RULE_ID_MAX) maxRule = v.ruleId;
+              if (!v) return;
+              if (Array.isArray(v.ruleIds)) {
+                v.ruleIds.forEach(function (rid) {
+                  if (rid > maxRule && rid <= RULE_ID_MAX) maxRule = rid;
+                });
+              } else if (v.ruleId > maxRule && v.ruleId <= RULE_ID_MAX) {
+                maxRule = v.ruleId;
+              }
             });
             if (maxRule >= RULE_ID_MIN) state.nextRuleId = maxRule + 1 <= RULE_ID_MAX ? maxRule + 1 : RULE_ID_MIN;
           }
@@ -272,7 +307,7 @@ export function pruneActiveDownloads() {
       delete state.activeDownloads[k];
       continue;
     }
-    const isTerminal = entry.status === 'complete' || entry.status === 'error';
+    const isTerminal = entry.status === 'complete' || entry.status === 'error' || entry.status === 'cancelled';
     if (isTerminal && now - (entry.updatedAt || 0) > COMPLETED_DOWNLOAD_TTL_MS) {
       delete state.activeDownloads[k];
     }
@@ -282,7 +317,7 @@ export function pruneActiveDownloads() {
     const sortedTerminal = remaining
       .filter(function (k) {
         const st = state.activeDownloads[k] && state.activeDownloads[k].status;
-        return st === 'complete' || st === 'error';
+        return st === 'complete' || st === 'error' || st === 'cancelled';
       })
       .sort(function (a, b) {
         return (state.activeDownloads[a].updatedAt || 0) - (state.activeDownloads[b].updatedAt || 0);
@@ -434,6 +469,7 @@ export function addOrMergeMedia(tabId, incoming) {
     url: incoming.url,
     altUrl: incoming.altUrl || '',
     altCodec: incoming.altCodec || '',
+    altFallbackUrls: Array.isArray(incoming.altFallbackUrls) ? incoming.altFallbackUrls : [],
     audioUrl: incoming.audioUrl || '',
     videoFallbackUrls: Array.isArray(incoming.videoFallbackUrls) ? incoming.videoFallbackUrls : [],
     audioFallbackUrls: Array.isArray(incoming.audioFallbackUrls) ? incoming.audioFallbackUrls : [],
@@ -527,6 +563,7 @@ export function addOrMergeMedia(tabId, incoming) {
       if (normalized.fallbackUrls.length) prev.fallbackUrls = normalized.fallbackUrls;
       if (normalized.altUrl) prev.altUrl = normalized.altUrl;
       if (normalized.altCodec) prev.altCodec = normalized.altCodec;
+      if (normalized.altFallbackUrls.length) prev.altFallbackUrls = normalized.altFallbackUrls;
     }
     prev.expiresAt = normalized.expiresAt || prev.expiresAt;
     prev.ts = normalized.ts;

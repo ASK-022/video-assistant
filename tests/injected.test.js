@@ -74,3 +74,38 @@ test('MAIN 世界按平台按需注入 core.js，ISOLATED 先加载 shared.js', 
     }
   }
 });
+
+test('B站优先选择高速商业 CDN 节点并降权 mcdn/szbdyd', async () => {
+  const page = loadInjected('https://www.bilibili.com/video/BV1cdn');
+  const api = 'https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1cdn';
+  const media = await page.api(api, {
+    data: {
+      dash: {
+        duration: 60,
+        video: [{
+          id: 80, codecid: 7, bandwidth: 1000,
+          baseUrl: 'https://xy11x22.mcdn.bilivideo.cn/v.m4s',
+          backupUrl: ['https://upos-sz-mirrorali.bilivideo.com/v.m4s', 'https://cn.szbdyd.com/v.m4s']
+        }],
+        audio: [{
+          id: 30280,
+          baseUrl: 'https://cn.szbdyd.com/a.m4s',
+          backupUrl: ['https://upos-sz-mirrorhw.bilivideo.com/a.m4s']
+        }]
+      }
+    }
+  });
+  assert.match(media[0].url, /upos-sz-mirrorali\.bilivideo\.com/);
+  assert.match(media[0].audioUrl, /upos-sz-mirrorhw\.bilivideo\.com/);
+});
+
+test('小红书清空列表后重扫可从 noteCache 恢复笔记', async () => {
+  const page = loadInjected('https://www.xiaohongshu.com/explore/66note1');
+  const feedUrl = 'https://edith.xiaohongshu.com/api/sns/web/v1/feed';
+  const payload = { data: { items: [{ id: '66note1', note_card: { title: '缓存测试', video: { media: { stream: { h264: [{ master_url: 'https://sns-video-bd.xhscdn.com/stream/n.mp4', duration: 5000 }] } } } } }] } };
+  assert.equal((await page.api(feedUrl, payload)).length, 1);
+  assert.equal((await page.api(feedUrl, payload)).length, 0);
+  page.message({ __dyCompassDlReset: true });
+  page.message({ __dyCompassDlRescan: true });
+  assert.equal(page.takeMedia().length, 1);
+});

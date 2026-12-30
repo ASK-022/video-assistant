@@ -232,6 +232,41 @@
     return out;
   }
 
+  function rankBiliCdnUrl(url) {
+    let h = '';
+    try {
+      h = new URL(url).hostname.toLowerCase();
+    } catch (_) {
+      return 2;
+    }
+    if (
+      /mcdn\.bilivideo\.cn/i.test(h) ||
+      /szbdyd\.com/i.test(h) ||
+      /^xy\d+x\d+/i.test(h) ||
+      /pcdn/i.test(h) ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) ||
+      h.includes(':')
+    ) {
+      return 2;
+    }
+    if (
+      /^upos-.*mirror.*\.bilivideo\.com$/i.test(h) ||
+      /^upos-.*estgoss.*\.bilivideo\.com$/i.test(h) ||
+      /^upos-.*\.bilivideo\.com$/i.test(h)
+    ) {
+      return 0;
+    }
+    return 1;
+  }
+
+  function sortBiliCdnUrls(urls) {
+    if (!Array.isArray(urls) || urls.length <= 1) return Array.isArray(urls) ? urls.slice() : [];
+    return urls
+      .map(function (u, idx) { return { u: u, r: rankBiliCdnUrl(u), idx: idx }; })
+      .sort(function (a, b) { return (a.r - b.r) || (a.idx - b.idx); })
+      .map(function (entry) { return entry.u; });
+  }
+
   function pickBestBiliAudio(dash) {
     const candidates = [];
     if (Array.isArray(dash.audio)) candidates.push.apply(candidates, dash.audio);
@@ -244,12 +279,13 @@
       const u = core.upgradeHttps(a.baseUrl || a.base_url || '');
       if (!u) return;
       const backups = core.pickAllUrlsFromArray(a.backupUrl || a.backup_url);
+      const ranked = sortBiliCdnUrls([u].concat(backups.filter(function (b) { return b !== u; })));
       const isStdAac = Number(a.id) >= 30200 && Number(a.id) <= 30290;
       const score = (isStdAac ? 1e12 : 0) + (Number(a.id) || 0) * 10000000 + (Number(a.bandwidth) || 0);
       if (!bestAudio || score > bestAudio.score) {
         bestAudio = {
-          url: u,
-          fallbackUrls: backups.filter(function (b) { return b !== u; }),
+          url: ranked[0],
+          fallbackUrls: ranked.slice(1),
           bandwidth: Number(a.bandwidth) || 0,
           score: score
         };
@@ -303,6 +339,7 @@
           const prev = grouped.get(key);
           if (!prev || bw > prev.bandwidth) {
             const backups = core.pickAllUrlsFromArray(v.backupUrl || v.backup_url);
+            const ranked = sortBiliCdnUrls([u].concat(backups.filter(function (b) { return b !== u; })));
             grouped.set(key, {
               qn: qn,
               codecid: cid,
@@ -311,8 +348,8 @@
               width: Number(v.width) || 0,
               height: Number(v.height) || 0,
               bandwidth: bw,
-              url: u,
-              fallbackUrls: backups.filter(function (b) { return b !== u; })
+              url: ranked[0],
+              fallbackUrls: ranked.slice(1)
             });
           }
         });
@@ -360,9 +397,10 @@
       const d = info.durl[0];
       const u = core.upgradeHttps(d.url);
       const backups = core.pickAllUrlsFromArray(d.backup_url).filter(function (b) { return b !== u; });
+      const ranked = sortBiliCdnUrls([u].concat(backups));
       outMedia.push({
-        url: u,
-        fallbackUrls: backups,
+        url: ranked[0],
+        fallbackUrls: ranked.slice(1),
         mediaType: 'video',
         codec: 'H.264',
         quality: BILI_QN_LABELS[Number(info.quality)] || '',

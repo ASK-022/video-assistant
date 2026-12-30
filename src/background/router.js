@@ -18,9 +18,10 @@ import {
   findItemById
 } from './store.js';
 import {
-  setDnrRefererRule,
+  setDnrRefererRules,
   revokeOffscreenAsset,
   cleanupDownloadResources,
+  cancelDownload,
   startDownloadForItem,
   processBatchQueue
 } from './downloader.js';
@@ -79,7 +80,7 @@ const ACTION_HANDLERS = {
       sendResponse({ ok: false });
       return false;
     }
-    setDnrRefererRule(meta.ruleId, meta.requestDomains, msg.referer || '')
+    setDnrRefererRules(meta, msg.referer || '')
       .then(function () { sendResponse({ ok: true }); })
       .catch(function () { sendResponse({ ok: false }); });
     return true;
@@ -94,6 +95,7 @@ const ACTION_HANDLERS = {
       percent: msg.percent || 0,
       loaded: msg.loaded || 0,
       total: msg.total || 0,
+      speed: msg.speed || 0,
       message: msg.message || ''
     });
     sendResponse({ ok: true });
@@ -119,6 +121,7 @@ const ACTION_HANDLERS = {
             tabId: msg.tabId,
             status: 'error',
             percent: 0,
+            speed: 0,
             message: (chrome.runtime.lastError && chrome.runtime.lastError.message) || '保存文件失败'
           });
           return;
@@ -129,7 +132,8 @@ const ACTION_HANDLERS = {
           tabId: msg.tabId,
           blobUrl: msg.blobUrl || '',
           opfsFileName: msg.opfsFileName || '',
-          ruleId: meta ? meta.ruleId : 0
+          ruleId: meta ? (meta.ruleId || 0) : 0,
+          ruleIds: meta && Array.isArray(meta.ruleIds) ? meta.ruleIds : (meta && meta.ruleId ? [meta.ruleId] : [])
         });
         persistDownloadStateNow();
       }
@@ -156,6 +160,7 @@ const ACTION_HANDLERS = {
             tabId: msg.tabId,
             status: 'error',
             percent: 0,
+            speed: 0,
             message: '大文件直链下载失败'
           });
           return;
@@ -166,7 +171,8 @@ const ACTION_HANDLERS = {
           tabId: msg.tabId,
           blobUrl: '',
           opfsFileName: '',
-          ruleId: meta ? meta.ruleId : 0
+          ruleId: meta ? (meta.ruleId || 0) : 0,
+          ruleIds: meta && Array.isArray(meta.ruleIds) ? meta.ruleIds : (meta && meta.ruleId ? [meta.ruleId] : [])
         });
         // Browser streams this file to disk itself; release batch slot so queued items proceed
         state.inFlightDownloads.delete(msg.downloadId);
@@ -175,6 +181,37 @@ const ACTION_HANDLERS = {
       }
     );
     sendResponse({ ok: true });
+    return false;
+  },
+
+  [ACTIONS.CANCEL_DOWNLOAD]: function (msg, sender, sendResponse) {
+    let cancelled = false;
+    if (msg.downloadId) {
+      cancelled = cancelDownload(msg.downloadId, '已取消');
+    } else if (msg.itemId) {
+      for (const [dlId, info] of Array.from(state.inFlightDownloads.entries())) {
+        if (info && info.itemId === msg.itemId) {
+          cancelDownload(dlId, '已取消');
+          cancelled = true;
+        }
+      }
+      const beforeLen = state.batchQueue.length;
+      state.batchQueue = state.batchQueue.filter(function (t) { return !t || !t.item || t.item.id !== msg.itemId; });
+      if (state.batchQueue.length !== beforeLen) {
+        cancelled = true;
+        persistDownloadStateNow();
+        broadcastDownloadProgress({
+          downloadId: '',
+          itemId: msg.itemId,
+          tabId: msg.tabId || (sender && sender.tab ? sender.tab.id : -1),
+          status: 'cancelled',
+          percent: 0,
+          speed: 0,
+          message: '已从队列取消'
+        });
+      }
+    }
+    sendResponse({ ok: cancelled });
     return false;
   },
 

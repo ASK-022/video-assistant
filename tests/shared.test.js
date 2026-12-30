@@ -66,3 +66,18 @@ test('最小体积可以设为 0', () => {
   assert.equal(S.parseMinSizeKB('250'), 250);
   assert.equal(S.parseMinSizeKB(''), 100);
 });
+
+test('B站 CDN 节点按速度优先级排序且 formatSpeed 正常格式化', () => {
+  const urls = [
+    'https://xy123x456.mcdn.bilivideo.cn:8082/v.m4s',
+    'https://upos-sz-mirrorcos.bilivideo.com/v.m4s',
+    'https://cn-hb.szbdyd.com/v.m4s',
+    'https://upos-sz-estgoss.bilivideo.com/v.m4s'
+  ];
+  const sorted = S.sortBiliCdnUrls(urls);
+  assert.equal(sorted[0], 'https://upos-sz-mirrorcos.bilivideo.com/v.m4s');
+  assert.equal(sorted[1], 'https://upos-sz-estgoss.bilivideo.com/v.m4s');
+  assert.match(S.formatSpeed(512), /512 B\/s/);
+  assert.match(S.formatSpeed(10 * 1024 * 1024), /10\.0 MB\/s/);
+  assert.equal(S.formatSpeed(0), '');
+});
