@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>视频助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img class="brand-icon" src="../icons/icon48.png" alt="视频助手">
+        <div class="brand-text">
+          <div class="brand-title">视频助手</div>
+          <div class="site-pill" id="sitePill">
+            <span class="site-dot" id="siteDot"></span>
+            <span id="siteLabel">检测中...</span>
+          </div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="btnRefresh" title="重新扫描页面视频与原图" aria-label="刷新">↻</button>
+        <button class="icon-btn" id="btnClear" title="清空当前页列表" aria-label="清空">🗑</button>
+        <button class="icon-btn" id="btnSettings" title="下载与显示设置" aria-label="设置">⚙</button>
+      </div>
+    </header>
+
+    <div class="main-view" id="mainView">
+      <div class="toolbar">
+        <div class="tabs" id="categoryTabs">
+          <button class="tab active" data-cat="all">全部 <span class="tab-cnt" id="cntAll">0</span></button>
+          <button class="tab" data-cat="video">视频 <span class="tab-cnt" id="cntVideo">0</span></button>
+          <button class="tab" data-cat="m3u8">M3U8流 <span class="tab-cnt" id="cntM3u8">0</span></button>
+          <button class="tab" data-cat="image">原图 <span class="tab-cnt" id="cntImage">0</span></button>
+        </div>
+        <div class="search-row">
+          <input type="text" class="search-input" id="searchInput" placeholder="搜索标题 / 作者 / 清晰度 / 链接...">
+        </div>
+        <div class="batch-row">
+          <label class="check-label">
+            <input type="checkbox" id="chkSelectAll">
+            <span>全选</span>
+          </label>
+          <div class="batch-actions">
+            <button class="batch-img-btn" id="btnDownloadAllImages" hidden>一键下原图 (0)</button>
+            <button class="batch-btn" id="btnBatchDownload" disabled>批量下载 (0)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="toast" id="toastBar" hidden></div>
+
+      <main class="media-list" id="mediaList"></main>
+
+      <footer class="footer">
+        <button class="record-btn" id="btnRecord">
+          <span class="rec-dot"></span>
+          <span id="recordBtnText">录制当前播放视频（含声音）</span>
+        </button>
+        <div class="footer-tip">遇到加密 Blob / 音画分离流时，点上方按钮边播边录兜底</div>
+      </footer>
+    </div>
+
+    <section class="settings-view" id="settingsView" hidden>
+      <div class="settings-head">
+        <span>插件设置</span>
+        <button class="back-btn" id="btnBackMain">返回列表</button>
+      </div>
+
+      <div class="settings-body">
+        <div class="field">
+          <label class="field-label" for="setFolderName">保存子文件夹名称（位于浏览器下载目录）</label>
+          <input class="field-input" id="setFolderName" type="text" placeholder="视频助手">
+        </div>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">按日期自动建子目录</div>
+            <div class="switch-desc">例如：视频助手/2026-12-30/视频.mp4</div>
+          </div>
+          <input type="checkbox" id="setDateSubfolder">
+        </label>
+
+        <div class="field">
+          <label class="field-label" for="setFilenameTemplate">文件命名规则</label>
+          <select class="field-select" id="setFilenameTemplate">
+            <option value="author_title">作者_标题（推荐）</option>
+            <option value="title_time">标题_时间戳</option>
+            <option value="title_only">仅标题</option>
+          </select>
+        </div>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">优先下载 H.264 编码</div>
+            <div class="switch-desc">推荐开启，剪映 / PR 直接导入不花屏</div>
+          </div>
+          <input type="checkbox" id="setPreferH264">
+        </label>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">WebP 原图自动转 PNG</div>
+            <div class="switch-desc">小红书 / 抖音图文推荐，剪映和 PS 直接拖入</div>
+          </div>
+          <input type="checkbox" id="setConvertWebpToPng">
+        </label>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">显示页面悬浮下载按钮</div>
+            <div class="switch-desc">在视频与图文右上角显示悬浮下载按钮及侧边快捷浮标</div>
+          </div>
+          <input type="checkbox" id="setFloatingEnabled">
+        </label>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">全网通用嗅探模式</div>
+            <div class="switch-desc">开启后可嗅探任意网站的视频与 M3U8 流</div>
+          </div>
+          <input type="checkbox" id="setUniversalSniff">
+        </label>
+
+        <div class="field">
+          <label class="field-label" for="setMinSizeKB">最小嗅探过滤体积（KB）</label>
+          <input class="field-input" id="setMinSizeKB" type="number" min="0" max="50000" step="10">
+        </div>
+
+        <button class="save-settings-btn" id="btnSaveSettings">保存设置</button>
+        <div class="save-hint" id="saveHint" hidden>已保存并立即生效</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

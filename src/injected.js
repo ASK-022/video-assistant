@@ -1,0 +1,1681 @@
+(function () {
+  'use strict';
+
+  if (window.__DY_COMPASS_DL_INJECTED__) return;
+  window.__DY_COMPASS_DL_INJECTED__ = true;
+
+  const BRIDGE_FLAG = '__dyCompassDl';
+  const READY_FLAG = '__dyCompassDlBridgeReady';
+  const RESCAN_FLAG = '__dyCompassDlRescan';
+  const MAX_QUEUE = 120;
+  const MAX_JSON_BYTES = 5 * 1024 * 1024;
+  const MAX_DEPTH = 12;
+  const MAX_NODES = 6000;
+
+  let bridgeReady = false;
+  const pendingQueue = [];
+  const emittedUrls = new Set();
+  const emittedMetaKeys = new Set();
+
+  const HOST = (location.hostname || '').toLowerCase();
+  const IS_XHS = HOST === 'xiaohongshu.com' || HOST.endsWith('.xiaohongshu.com') || HOST === 'xhslink.com' || HOST.endsWith('.xhslink.com');
+  const IS_BILI = HOST === 'bilibili.com' || HOST.endsWith('.bilibili.com') || HOST === 'b23.tv' || HOST.endsWith('.b23.tv');
+  const IS_DOUYIN = HOST === 'douyin.com' || HOST.endsWith('.douyin.com') || HOST === 'iesdouyin.com' || HOST.endsWith('.iesdouyin.com');
+
+  const VIDEO_CDN_RE = /(?:douyinvod\.com|bytevcloudapi\.com|zjcdn\.com|snssdk\.com|ixigua\.com|volccdn\.com|volces\.com|ecombdimg\.com|bytedtos\.com|amemv\.com|pstatp\.com|xhscdn\.com|bilivideo\.com|bilivideo\.cn)/i;
+  const STATIC_EXT_RE = /\.(?:jpg|jpeg|png|webp|gif|svg|heic|avif|ico|css|js|mjs|woff|woff2|ttf|otf|json|xml)(\?|#|$)/i;
+  const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|flv)(\?|#|$)/i;
+  const M3U8_EXT_RE = /\.m3u8(\?|#|$)/i;
+  const MEDIA_HINT_RE = /(?:video|aweme|item|play|material|detail|list|rank|compass|buyin|douyinvod|mp4|m3u8|creative|feed|content|playurl|dynamic|opus|season|view)/i;
+
+  const URL_FIELD_KEYS = new Set([
+    'play_url',
+    'video_url',
+    'video_play_url',
+    'mp4_url',
+    'origin_video_url',
+    'main_url',
+    'backup_url',
+    'm3u8_url',
+    'media_url',
+    'video_src',
+    'playaddr',
+    'play_addr',
+    'play_addr_h264',
+    'play_addr_lowbr',
+    'download_addr',
+    'download_url',
+    'src'
+  ]);
+
+  const TITLE_KEYS = [
+    'desc',
+    'title',
+    'video_title',
+    'item_title',
+    'material_title',
+    'material_name',
+    'name',
+    'caption',
+    'content_title',
+    'product_title',
+    'aweme_title',
+    'short_title'
+  ];
+
+  const AUTHOR_KEYS = [
+    'nickname',
+    'author_name',
+    'author_nickname',
+    'user_name',
+    'creator_name',
+    'shop_name',
+    'nick_name',
+    'anchor_name',
+    'kol_name'
+  ];
+
+  const COVER_KEYS = [
+    'cover',
+    'cover_url',
+    'origin_cover',
+    'dynamic_cover',
+    'poster',
+    'poster_url',
+    'thumb',
+    'thumbnail',
+    'video_cover',
+    'first_frame',
+    'pic_url'
+  ];
+
+  const ID_KEYS = [
+    'aweme_id',
+    'item_id',
+    'video_id',
+    'vid',
+    'material_id',
+    'content_id',
+    'creative_id'
+  ];
+
+  const BILI_QN_LABELS = {
+    127: '8K 超高清',
+    126: '杜比视界',
+    125: 'HDR 真彩',
+    120: '4K 超清',
+    116: '1080P 60帧',
+    112: '1080P+ 高码率',
+    80: '1080P 高清',
+    74: '720P 60帧',
+    64: '720P 高清',
+    32: '480P 清晰',
+    16: '360P 流畅'
+  };
+
+  const BILI_CODEC_MAP = {
+    7: 'H.264',
+    12: 'HEVC',
+    13: 'AV1'
+  };
+
+  const biliPageMeta = {
+    bvid: '',
+    cid: 0,
+    title: '',
+    partTitle: '',
+    partIndex: 1,
+    author: '',
+    cover: '',
+    duration: 0
+  };
+
+  function postToBridge(type, payload) {
+    if (!payload) return;
+    if (bridgeReady) {
+      try {
+        window.postMessage({ [BRIDGE_FLAG]: true, type: type, payload: payload }, '*');
+      } catch (_) {}
+      return;
+    }
+    if (pendingQueue.length < MAX_QUEUE) {
+      pendingQueue.push({ type: type, payload: payload });
+    }
+  }
+
+  function flushQueue() {
+    bridgeReady = true;
+    while (pendingQueue.length) {
+      const msg = pendingQueue.shift();
+      try {
+        window.postMessage({ [BRIDGE_FLAG]: true, type: msg.type, payload: msg.payload }, '*');
+      } catch (_) {}
+    }
+  }
+
+  function isHttpUrl(val) {
+    return typeof val === 'string' && /^(?:https?:)?\/\//i.test(val) && val.length < 4096;
+  }
+
+  function upgradeHttps(url) {
+    if (!isHttpUrl(url)) return '';
+    let u = url.trim();
+    if (u.startsWith('//')) u = 'https:' + u;
+    return u.replace(/^http:\/\//i, 'https://');
+  }
+
+  function normalizeNoWatermark(url) {
+    let u = upgradeHttps(url);
+    if (!u) return '';
+    if (u.includes('/playwm/')) {
+      u = u.replace('/playwm/', '/play/');
+    }
+    return u;
+  }
+
+  function stripBiliImageResizeLocal(url) {
+    let u = upgradeHttps(url);
+    if (!u) return '';
+    if (/hdslb\.com/i.test(u)) {
+      u = u.replace(/@[^/?#]*(\?|$)/, '$1');
+    }
+    return u;
+  }
+
+  function extractXhsImageKeyLocal(rawUrl, traceId) {
+    if (typeof rawUrl === 'string' && rawUrl) {
+      const clean = upgradeHttps(rawUrl);
+      const specMatch = clean.match(/\/((?:spectrum|notes_pre_post)\/[a-zA-Z0-9_-]+)/i);
+      if (specMatch && specMatch[1]) {
+        return specMatch[1].replace(/!.*$/, '');
+      }
+      const gMatch = clean.match(/\/(1040g[a-zA-Z0-9_-]+)/i);
+      if (gMatch && gMatch[1]) {
+        return gMatch[1].replace(/!.*$/, '');
+      }
+    }
+    if (typeof traceId === 'string' && traceId.trim()) {
+      return traceId.trim().replace(/^\/+/, '').replace(/!.*$/, '');
+    }
+    return '';
+  }
+
+  function buildXhsOriginalImageUrlsLocal(rawUrl, traceId) {
+    const urls = [];
+    const push = function (u) {
+      const n = upgradeHttps(u);
+      if (n && urls.indexOf(n) === -1) urls.push(n);
+    };
+    const key = extractXhsImageKeyLocal(rawUrl, traceId);
+    if (key) {
+      push('https://ci.xiaohongshu.com/' + key + '?imageView2/2/w/format/png');
+      push('https://sns-img-hw.xhscdn.com/' + key + '?imageView2/2/w/format/png');
+      push('https://sns-img-bd.xhscdn.com/' + key + '?imageView2/2/w/format/png');
+    }
+    push(rawUrl);
+    return urls;
+  }
+
+  function isCandidateVideoUrl(url) {
+    if (!isHttpUrl(url)) return false;
+    const lower = url.toLowerCase();
+    if (STATIC_EXT_RE.test(lower)) return false;
+    if (lower.includes('mime_type=image') && !lower.includes('mime_type=video')) return false;
+    if (lower.includes('mime_type=audio') || lower.includes('audio_mp4') || lower.includes('media_type=audio')) {
+      return false;
+    }
+    if (lower.endsWith('.m4s') || /\.m4s(\?|#|$)/i.test(lower)) return false;
+    if (M3U8_EXT_RE.test(lower) || VIDEO_EXT_RE.test(lower)) return true;
+    if (VIDEO_CDN_RE.test(lower)) {
+      if (
+        lower.includes('mime_type=video') ||
+        lower.includes('/video/') ||
+        lower.includes('tos-cn-v-') ||
+        lower.includes('play') ||
+        lower.includes('aweme') ||
+        lower.includes('douyinvod.com') ||
+        lower.includes('bytevcloudapi.com')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function pickFirstUrlFromField(val) {
+    if (!val) return '';
+    if (typeof val === 'string') return isHttpUrl(val) ? val : '';
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        if (typeof val[i] === 'string' && isHttpUrl(val[i])) return val[i];
+      }
+      return '';
+    }
+    if (typeof val === 'object') {
+      if (Array.isArray(val.url_list)) {
+        for (let i = 0; i < val.url_list.length; i++) {
+          if (typeof val.url_list[i] === 'string' && isHttpUrl(val.url_list[i])) return val.url_list[i];
+        }
+      }
+      if (typeof val.url === 'string' && isHttpUrl(val.url)) return val.url;
+      if (typeof val.main_url === 'string' && isHttpUrl(val.main_url)) return val.main_url;
+      if (typeof val.backup_url === 'string' && isHttpUrl(val.backup_url)) return val.backup_url;
+    }
+    return '';
+  }
+
+  function pickAllUrlsFromArray(arr) {
+    const out = [];
+    if (!Array.isArray(arr)) return out;
+    for (let i = 0; i < arr.length; i++) {
+      const u = upgradeHttps(arr[i]);
+      if (u && out.indexOf(u) === -1) out.push(u);
+    }
+    return out;
+  }
+
+  function pickCover(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    for (let i = 0; i < COVER_KEYS.length; i++) {
+      const k = COVER_KEYS[i];
+      if (obj[k]) {
+        const u = pickFirstUrlFromField(obj[k]);
+        if (u) return upgradeHttps(u);
+      }
+    }
+    if (obj.video && typeof obj.video === 'object') {
+      for (let i = 0; i < COVER_KEYS.length; i++) {
+        const k = COVER_KEYS[i];
+        if (obj.video[k]) {
+          const u = pickFirstUrlFromField(obj.video[k]);
+          if (u) return upgradeHttps(u);
+        }
+      }
+    }
+    return '';
+  }
+
+  function pickString(obj, keys) {
+    if (!obj || typeof obj !== 'object') return '';
+    for (let i = 0; i < keys.length; i++) {
+      const v = obj[keys[i]];
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed && trimmed.length <= 240 && !/^https?:\/\//i.test(trimmed)) {
+          return trimmed;
+        }
+      }
+    }
+    return '';
+  }
+
+  function pickAuthor(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    if (typeof obj.author === 'string' && obj.author.trim()) return obj.author.trim();
+    if (obj.author && typeof obj.author === 'object') {
+      const n = pickString(obj.author, AUTHOR_KEYS);
+      if (n) return n;
+    }
+    if (obj.user && typeof obj.user === 'object') {
+      const n = pickString(obj.user, AUTHOR_KEYS);
+      if (n) return n;
+    }
+    if (obj.owner && typeof obj.owner === 'object') {
+      const n = pickString(obj.owner, AUTHOR_KEYS);
+      if (n) return n;
+    }
+    if (obj.anchor && typeof obj.anchor === 'object') {
+      const n = pickString(obj.anchor, AUTHOR_KEYS);
+      if (n) return n;
+    }
+    return pickString(obj, AUTHOR_KEYS);
+  }
+
+  function pickId(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    for (let i = 0; i < ID_KEYS.length; i++) {
+      const v = obj[ID_KEYS[i]];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v) && v > 1000) return String(v);
+    }
+    return '';
+  }
+
+  function normalizeDuration(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    if (num > 3600 * 5) return Math.round((num / 1000) * 10) / 10;
+    return Math.round(num * 10) / 10;
+  }
+
+  function formatQualityLabel(width, height) {
+    const w = Number(width) || 0;
+    const h = Number(height) || 0;
+    const shortSide = w && h ? Math.min(w, h) : Math.max(w, h);
+    if (shortSide >= 2160) return '4K';
+    if (shortSide >= 1080) return '1080p';
+    if (shortSide >= 720) return '720p';
+    if (shortSide >= 540) return '540p';
+    if (shortSide >= 360) return '360p';
+    return '';
+  }
+
+  function dedupEmitKey(url) {
+    try {
+      const u = new URL(url);
+      return u.hostname + u.pathname + (u.searchParams.get('video_id') || u.searchParams.get('vid') || '');
+    } catch (_) {
+      return url.slice(0, 180);
+    }
+  }
+
+  function emitMediaBatch(items) {
+    if (!items || !items.length) return;
+    const fresh = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || !item.url) continue;
+      const key =
+        (item.mediaType || 'video') + '|' +
+        (item.platform || '') + '|' +
+        (item.mediaType === 'dash' || item.mediaType === 'image' ? (item.awemeId || '') + '|' + (item.imageIndex !== undefined ? item.imageIndex : '') + '|' : '') +
+        dedupEmitKey(item.url);
+      if (emittedUrls.has(key)) continue;
+      if (emittedUrls.size > 2000) emittedUrls.clear();
+      emittedUrls.add(key);
+      fresh.push(item);
+    }
+    if (fresh.length) {
+      postToBridge('API_MEDIA', fresh);
+    }
+  }
+
+  function emitMetaHints(hints) {
+    if (!hints || !hints.length) return;
+    const fresh = [];
+    for (let i = 0; i < hints.length; i++) {
+      const h = hints[i];
+      if (!h || (!h.awemeId && !h.title)) continue;
+      const key = (h.awemeId || '') + '|' + (h.title || '').slice(0, 40);
+      if (emittedMetaKeys.has(key)) continue;
+      if (emittedMetaKeys.size > 1000) emittedMetaKeys.clear();
+      emittedMetaKeys.add(key);
+      fresh.push(h);
+    }
+    if (fresh.length) {
+      postToBridge('META_HINT', fresh);
+    }
+  }
+
+  // =========================================================================
+  // 1. DOUYIN EXTRACTOR (Video + Original Images + Live Photos)
+  // =========================================================================
+  function pickBestDouyinImageUrls(img) {
+    const candidates = [];
+    const pushAll = function (arr) {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        const u = upgradeHttps(arr[i]);
+        if (u && candidates.indexOf(u) === -1) candidates.push(u);
+      }
+    };
+    // Prefer download_url_list (often full original unwatermarked) before url_list
+    pushAll(img && img.download_url_list);
+    pushAll(img && img.url_list);
+
+    // Reorder so non-webp comes first while keeping original order inside each group
+    const nonWebp = [];
+    const webp = [];
+    candidates.forEach(function (u) {
+      if (/\.webp(\?|#|$)/i.test(u) || /format=webp/i.test(u)) webp.push(u);
+      else nonWebp.push(u);
+    });
+    return nonWebp.concat(webp);
+  }
+
+  function extractFromAweme(aweme, outMedia, outHints) {
+    if (!aweme || typeof aweme !== 'object') return false;
+    const target = aweme.aweme_info && typeof aweme.aweme_info === 'object' ? aweme.aweme_info : aweme;
+    if (!target.aweme_id && !target.video && !Array.isArray(target.images)) return false;
+
+    const awemeId = target.aweme_id ? String(target.aweme_id) : pickId(target);
+    const title = pickString(target, TITLE_KEYS);
+    const author = pickAuthor(target);
+    const cover = pickCover(target);
+
+    if (awemeId || title) {
+      outHints.push({
+        awemeId: awemeId,
+        title: title,
+        author: author,
+        cover: cover,
+        ts: Date.now()
+      });
+    }
+
+    let extracted = false;
+
+    // ALWAYS extract image carousel (图文/图集) even when target.video exists (BGM track!)
+    if (Array.isArray(target.images) && target.images.length > 0) {
+      target.images.forEach(function (img, idx) {
+        if (!img || typeof img !== 'object') return;
+        const urls = pickBestDouyinImageUrls(img);
+        if (urls.length) {
+          outMedia.push({
+            url: urls[0],
+            fallbackUrls: urls.slice(1),
+            mediaType: 'image',
+            isOriginalImage: true,
+            imageIndex: idx,
+            width: Number(img.width) || 0,
+            height: Number(img.height) || 0,
+            awemeId: awemeId,
+            title: title,
+            author: author,
+            cover: urls[0],
+            platform: 'douyin',
+            source: 'api',
+            pageUrl: location.href,
+            referer: location.origin + '/',
+            ts: Date.now()
+          });
+          extracted = true;
+        }
+        // Douyin 实况图 (Live Photo video embedded inside images[i].video)
+        if (img.video && typeof img.video === 'object') {
+          const lpUrl = normalizeNoWatermark(
+            pickFirstUrlFromField(img.video.play_addr_h264) || pickFirstUrlFromField(img.video.play_addr)
+          );
+          if (lpUrl) {
+            outMedia.push({
+              url: lpUrl,
+              mediaType: 'video',
+              isLivePhoto: true,
+              livePhotoIndex: idx,
+              width: Number(img.video.width) || Number(img.width) || 0,
+              height: Number(img.video.height) || Number(img.height) || 0,
+              duration: normalizeDuration(img.video.duration),
+              awemeId: awemeId,
+              title: title,
+              author: author,
+              cover: urls[0] || cover,
+              platform: 'douyin',
+              source: 'api',
+              pageUrl: location.href,
+              referer: location.origin + '/',
+              ts: Date.now()
+            });
+            extracted = true;
+          }
+        }
+      });
+    }
+
+    // Extract video if present and not purely a background audio holder for an image carousel
+    const isImagePost = Array.isArray(target.images) && target.images.length > 0;
+    const v = target.video;
+    if (v && typeof v === 'object' && !isImagePost) {
+      const width = Number(v.width) || 0;
+      const height = Number(v.height) || 0;
+      const duration = normalizeDuration(v.duration || target.duration);
+
+      let bestH264 = null;
+      let bestAny = null;
+
+      if (Array.isArray(v.bit_rate)) {
+        for (let i = 0; i < v.bit_rate.length; i++) {
+          const br = v.bit_rate[i];
+          if (!br || !br.play_addr) continue;
+          const u = normalizeNoWatermark(pickFirstUrlFromField(br.play_addr));
+          if (!u) continue;
+          const isHevc = br.is_h265 === 1 || br.is_bytevc1 === 1 || br.codec_type === 1;
+          const score = Number(br.bit_rate) || 0;
+          const dataSize = Number(br.play_addr.data_size) || 0;
+          const cand = {
+            url: u,
+            codec: isHevc ? 'HEVC' : 'H.264',
+            score: score,
+            size: dataSize,
+            width: Number(br.play_addr.width) || width,
+            height: Number(br.play_addr.height) || height
+          };
+          if (!isHevc && (!bestH264 || cand.score > bestH264.score)) bestH264 = cand;
+          if (!bestAny || cand.score > bestAny.score) bestAny = cand;
+        }
+      }
+
+      if (!bestH264 && v.play_addr_h264) {
+        const u = normalizeNoWatermark(pickFirstUrlFromField(v.play_addr_h264));
+        if (u) {
+          bestH264 = {
+            url: u,
+            codec: 'H.264',
+            score: 1,
+            size: Number(v.play_addr_h264.data_size) || 0,
+            width: Number(v.play_addr_h264.width) || width,
+            height: Number(v.play_addr_h264.height) || height
+          };
+        }
+      }
+
+      if (!bestAny && v.play_addr) {
+        const u = normalizeNoWatermark(pickFirstUrlFromField(v.play_addr));
+        if (u) {
+          bestAny = {
+            url: u,
+            codec: bestH264 ? 'H.264' : '未知',
+            score: 1,
+            size: Number(v.play_addr.data_size) || 0,
+            width: Number(v.play_addr.width) || width,
+            height: Number(v.play_addr.height) || height
+          };
+        }
+      }
+
+      const chosen = bestH264 || bestAny;
+      if (chosen) {
+        const alt = bestAny && bestAny.url !== chosen.url ? bestAny : null;
+        outMedia.push({
+          url: chosen.url,
+          altUrl: alt ? alt.url : '',
+          altCodec: alt ? alt.codec : '',
+          mediaType: M3U8_EXT_RE.test(chosen.url) ? 'm3u8' : 'video',
+          codec: chosen.codec,
+          quality: formatQualityLabel(chosen.width, chosen.height),
+          width: chosen.width,
+          height: chosen.height,
+          size: chosen.size,
+          duration: duration,
+          awemeId: awemeId,
+          title: title,
+          author: author,
+          cover: cover,
+          platform: IS_DOUYIN ? 'douyin' : '',
+          source: 'api',
+          pageUrl: location.href,
+          referer: location.origin + '/',
+          ts: Date.now()
+        });
+        extracted = true;
+      }
+    }
+
+    return extracted;
+  }
+
+  // =========================================================================
+  // 2. XIAOHONGSHU EXTRACTOR (Video + Original Images + Live Photos)
+  // =========================================================================
+  function unwrapVue(val) {
+    let cur = val;
+    for (let i = 0; i < 4 && cur && typeof cur === 'object'; i++) {
+      if (Object.prototype.hasOwnProperty.call(cur, '_rawValue') && cur._rawValue !== undefined) {
+        cur = cur._rawValue;
+      } else if (Object.prototype.hasOwnProperty.call(cur, '_value') && cur._value !== undefined) {
+        cur = cur._value;
+      } else if (cur.__v_isRef && Object.prototype.hasOwnProperty.call(cur, 'value')) {
+        cur = cur.value;
+      } else {
+        break;
+      }
+    }
+    return cur;
+  }
+
+  function findXhsVideoUrlFallback(obj, depth, seen) {
+    if (!obj || typeof obj !== 'object' || depth > 8) return '';
+    if (seen.has(obj)) return '';
+    seen.add(obj);
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const val = unwrapVue(obj[keys[i]]);
+      if (typeof val === 'string') {
+        const u = upgradeHttps(val);
+        if (u && /xhscdn\.(?:com|net)/i.test(u) && !STATIC_EXT_RE.test(u) && (VIDEO_EXT_RE.test(u) || M3U8_EXT_RE.test(u) || /\/stream\/|sns-video-|sns-bak-v/i.test(u))) {
+          return u;
+        }
+      } else if (val && typeof val === 'object') {
+        const found = findXhsVideoUrlFallback(val, depth + 1, seen);
+        if (found) return found;
+      }
+    }
+    return '';
+  }
+
+  function pickXhsBestStreams(rawVideoObj) {
+    const out = { bestH264: null, bestAlt: null };
+    const videoObj = unwrapVue(rawVideoObj);
+    if (!videoObj || typeof videoObj !== 'object') return out;
+    const media = unwrapVue(videoObj.media) || {};
+    const stream = unwrapVue(media.stream) || unwrapVue(videoObj.stream) || {};
+
+    const collectGroup = function (rawArr, codecLabel) {
+      const arr = unwrapVue(rawArr);
+      if (!Array.isArray(arr)) return null;
+      let best = null;
+      for (let i = 0; i < arr.length; i++) {
+        const s = unwrapVue(arr[i]);
+        if (!s || typeof s !== 'object') continue;
+        const primary = upgradeHttps(unwrapVue(s.masterUrl || s.master_url || s.url || ''));
+        const backups = pickAllUrlsFromArray(unwrapVue(s.backupUrls || s.backup_urls));
+        const urls = [];
+        if (primary) urls.push(primary);
+        backups.forEach(function (u) {
+          if (urls.indexOf(u) === -1) urls.push(u);
+        });
+        if (!urls.length) continue;
+        const width = Number(unwrapVue(s.width)) || 0;
+        const height = Number(unwrapVue(s.height)) || 0;
+        const bitrate = Number(unwrapVue(s.videoBitrate || s.video_bitrate || s.avgBitrate || s.avg_bitrate)) || 0;
+        const size = Number(unwrapVue(s.size)) || 0;
+        const capa = unwrapVue(videoObj.capa);
+        const duration = normalizeDuration(unwrapVue(s.duration) || (capa && unwrapVue(capa.duration)));
+        const score = (Math.min(width || 0, height || 0) * 10000000) + bitrate + (size ? 1 : 0);
+        const cand = {
+          url: urls[0],
+          fallbackUrls: urls.slice(1),
+          codec: codecLabel,
+          width: width,
+          height: height,
+          size: size,
+          duration: duration,
+          score: score
+        };
+        if (!best || cand.score > best.score) best = cand;
+      }
+      return best;
+    };
+
+    const h264 = collectGroup(stream.h264, 'H.264');
+    const h265 = collectGroup(stream.h265, 'HEVC');
+    const h266 = collectGroup(stream.h266, 'H.266');
+    const av1 = collectGroup(stream.av1, 'AV1');
+
+    // Also include originVideoKey / origin_video_key CDN mirrors as fallbacks
+    const consumer = unwrapVue(videoObj.consumer) || {};
+    const originKey = unwrapVue(consumer.originVideoKey || consumer.origin_video_key || videoObj.originVideoKey || videoObj.origin_video_key || '');
+    const originFallbacks = [];
+    if (typeof originKey === 'string' && originKey.trim()) {
+      const k = originKey.trim().replace(/^\/+/, '');
+      originFallbacks.push('https://sns-video-bd.xhscdn.com/' + k);
+      originFallbacks.push('https://sns-video-al.xhscdn.com/' + k);
+      originFallbacks.push('https://sns-video-hw.xhscdn.com/' + k);
+    }
+
+    if (h264) {
+      originFallbacks.forEach(function (u) {
+        if (u !== h264.url && h264.fallbackUrls.indexOf(u) === -1) h264.fallbackUrls.push(u);
+      });
+      out.bestH264 = h264;
+      out.bestAlt = h265 || h266 || av1 || null;
+    } else if (h265 || h266 || av1) {
+      const chosen = h265 || h266 || av1;
+      originFallbacks.forEach(function (u) {
+        if (u !== chosen.url && chosen.fallbackUrls.indexOf(u) === -1) chosen.fallbackUrls.push(u);
+      });
+      out.bestH264 = chosen;
+    } else if (originFallbacks.length) {
+      const capa = unwrapVue(videoObj.capa);
+      out.bestH264 = {
+        url: originFallbacks[0],
+        fallbackUrls: originFallbacks.slice(1),
+        codec: 'H.264',
+        width: 0,
+        height: 0,
+        size: 0,
+        duration: normalizeDuration(capa && unwrapVue(capa.duration))
+      };
+    } else {
+      const fbUrl = findXhsVideoUrlFallback(videoObj, 0, new WeakSet());
+      if (fbUrl) {
+        out.bestH264 = {
+          url: fbUrl,
+          fallbackUrls: [],
+          codec: '',
+          width: 0,
+          height: 0,
+          size: 0,
+          duration: 0
+        };
+      }
+    }
+
+    return out;
+  }
+
+  function pickXhsImageRawUrl(imgObj) {
+    if (!imgObj || typeof imgObj !== 'object') return '';
+    const infoList = imgObj.infoList || imgObj.info_list;
+    if (Array.isArray(infoList)) {
+      for (let i = 0; i < infoList.length; i++) {
+        const info = infoList[i];
+        if (!info || !info.url) continue;
+        const scene = info.imageScene || info.image_scene || '';
+        if (scene === 'WB_DFT' || scene === 'CRD_WM_DFT') {
+          return upgradeHttps(info.url);
+        }
+      }
+      for (let i = 0; i < infoList.length; i++) {
+        if (infoList[i] && infoList[i].url) return upgradeHttps(infoList[i].url);
+      }
+    }
+    return upgradeHttps(imgObj.urlDefault || imgObj.url_default || imgObj.url || imgObj.urlPre || imgObj.url_pre || '');
+  }
+
+  function extractXhsNote(rawNote, emitMedia, outMedia, outHints, fallbackId) {
+    const note = unwrapVue(rawNote);
+    if (!note || typeof note !== 'object') return;
+    const noteId = String(unwrapVue(note.noteId || note.note_id || note.id) || fallbackId || '');
+    const rawTitle = String(unwrapVue(note.title) || '').trim();
+    const rawDesc = String(unwrapVue(note.desc) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const title = rawTitle || rawDesc;
+    const userObj = unwrapVue(note.user);
+    const author = (userObj && String(unwrapVue(userObj.nickname || userObj.nickName || userObj.nick_name) || '')) || '';
+    const imageList = unwrapVue(note.imageList || note.image_list) || [];
+    const firstImgUrl = Array.isArray(imageList) && imageList[0] ? pickXhsImageRawUrl(unwrapVue(imageList[0])) : '';
+    const coverObj = unwrapVue(note.cover);
+    const cover = firstImgUrl || upgradeHttps((coverObj && unwrapVue(coverObj.urlDefault || coverObj.url_default || coverObj.urlPre || coverObj.url)) || '');
+
+    if (noteId || title) {
+      outHints.push({
+        awemeId: noteId,
+        title: title,
+        author: author,
+        cover: cover,
+        ts: Date.now()
+      });
+    }
+
+    if (!emitMedia) return;
+
+    // Video note
+    if (note.video && typeof note.video === 'object') {
+      const streams = pickXhsBestStreams(note.video);
+      if (streams.bestH264 && streams.bestH264.url) {
+        const s = streams.bestH264;
+        outMedia.push({
+          url: s.url,
+          fallbackUrls: s.fallbackUrls || [],
+          altUrl: streams.bestAlt ? streams.bestAlt.url : '',
+          altCodec: streams.bestAlt ? streams.bestAlt.codec : '',
+          mediaType: M3U8_EXT_RE.test(s.url) ? 'm3u8' : 'video',
+          codec: s.codec,
+          quality: formatQualityLabel(s.width, s.height),
+          width: s.width,
+          height: s.height,
+          size: s.size,
+          duration: s.duration,
+          awemeId: noteId,
+          title: title,
+          author: author,
+          cover: cover,
+          platform: 'xhs',
+          source: 'api',
+          pageUrl: location.href,
+          referer: 'https://www.xiaohongshu.com/',
+          ts: Date.now()
+        });
+      }
+    }
+
+    // Image carousel (Original unwatermarked PNG chain) + 实况图 (Live Photo)
+    if (Array.isArray(imageList) && imageList.length > 0 && !(note.type === 'video' && note.video)) {
+      imageList.forEach(function (img, idx) {
+        if (!img || typeof img !== 'object') return;
+        const signedRaw = pickXhsImageRawUrl(img);
+        const traceId = img.traceId || img.trace_id || img.fileId || img.file_id || '';
+        const origChain = buildXhsOriginalImageUrlsLocal(signedRaw, traceId);
+        if (origChain.length) {
+          outMedia.push({
+            url: origChain[0],
+            fallbackUrls: origChain.slice(1),
+            mediaType: 'image',
+            isOriginalImage: true,
+            imageIndex: idx,
+            width: Number(img.width) || 0,
+            height: Number(img.height) || 0,
+            awemeId: noteId,
+            title: title,
+            author: author,
+            cover: signedRaw || origChain[0],
+            platform: 'xhs',
+            source: 'api',
+            pageUrl: location.href,
+            referer: 'https://www.xiaohongshu.com/',
+            ts: Date.now()
+          });
+        }
+
+        // XHS Live Photo (实况图)
+        const isLive = !!(img.livePhoto || img.live_photo);
+        if (isLive && img.stream) {
+          const lp = pickXhsBestStreams({ stream: img.stream });
+          if (lp.bestH264 && lp.bestH264.url) {
+            outMedia.push({
+              url: lp.bestH264.url,
+              fallbackUrls: lp.bestH264.fallbackUrls || [],
+              mediaType: 'video',
+              isLivePhoto: true,
+              livePhotoIndex: idx,
+              codec: lp.bestH264.codec,
+              width: lp.bestH264.width || Number(img.width) || 0,
+              height: lp.bestH264.height || Number(img.height) || 0,
+              duration: lp.bestH264.duration || 0,
+              awemeId: noteId,
+              title: title,
+              author: author,
+              cover: signedRaw || cover,
+              platform: 'xhs',
+              source: 'api',
+              pageUrl: location.href,
+              referer: 'https://www.xiaohongshu.com/',
+              ts: Date.now()
+            });
+          }
+        }
+      });
+    }
+  }
+
+  function scanXhsScriptFallback(outMedia, outHints) {
+    try {
+      const scripts = document.querySelectorAll('script');
+      for (let i = 0; i < scripts.length; i++) {
+        const text = scripts[i].textContent || '';
+        const idx = text.indexOf('window.__INITIAL_STATE__=');
+        if (idx === -1) continue;
+        const braceStart = text.indexOf('{', idx);
+        if (braceStart === -1) continue;
+        let jsonStr = text.slice(braceStart).trim().replace(/;\s*$/, '').replace(/\bundefined\b/g, 'null');
+        if (jsonStr.length > MAX_JSON_BYTES) continue;
+        const parsed = JSON.parse(jsonStr);
+        const noteMod = parsed && parsed.note;
+        const detailMap = noteMod && (noteMod.noteDetailMap || noteMod.note_detail_map);
+        if (!detailMap || typeof detailMap !== 'object') continue;
+        const keys = Object.keys(detailMap);
+        for (let k = 0; k < keys.length; k++) {
+          const entry = detailMap[keys[k]];
+          if (entry && entry.note) {
+            extractXhsNote(entry.note, true, outMedia, outHints);
+          }
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function scanXhsInitialState() {
+    if (!IS_XHS) return;
+    try {
+      const outMedia = [];
+      const outHints = [];
+      const state = unwrapVue(window.__INITIAL_STATE__);
+      const noteMod = state && typeof state === 'object' ? unwrapVue(state.note) : null;
+      const detailMap = noteMod && typeof noteMod === 'object' ? unwrapVue(noteMod.noteDetailMap || noteMod.note_detail_map) : null;
+
+      if (detailMap && typeof detailMap === 'object') {
+        const urlMatch = location.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+        const currentId = urlMatch ? urlMatch[1] : '';
+        let foundCurrent = false;
+
+        if (currentId && detailMap[currentId]) {
+          const curEntry = unwrapVue(detailMap[currentId]);
+          if (curEntry && curEntry.note) {
+            extractXhsNote(curEntry.note, true, outMedia, outHints);
+            foundCurrent = true;
+          }
+        }
+
+        if (!foundCurrent) {
+          const keys = Object.keys(detailMap);
+          for (let i = 0; i < keys.length; i++) {
+            const entry = unwrapVue(detailMap[keys[i]]);
+            const noteObj = entry && unwrapVue(entry.note);
+            if (!noteObj || typeof noteObj !== 'object') continue;
+            const imgList = unwrapVue(noteObj.imageList || noteObj.image_list);
+            if (noteObj.video || (Array.isArray(imgList) && imgList.length)) {
+              extractXhsNote(noteObj, true, outMedia, outHints);
+            }
+          }
+        }
+      }
+
+      // Fallback to raw SSR <script> tag if Vue cleared window.__INITIAL_STATE__
+      if (!outMedia.length) {
+        scanXhsScriptFallback(outMedia, outHints);
+      }
+
+      if (outHints.length) emitMetaHints(outHints);
+      if (outMedia.length) emitMediaBatch(outMedia);
+    } catch (_) {}
+  }
+
+  // =========================================================================
+  // 3. BILIBILI EXTRACTOR (DASH Lossless Mux + Direct DURL + Covers + Opus)
+  // =========================================================================
+  function getBiliPartIndex() {
+    try {
+      const u = new URL(location.href);
+      const p = parseInt(u.searchParams.get('p') || '1', 10);
+      return Number.isFinite(p) && p > 0 ? p : 1;
+    } catch (_) {
+      return 1;
+    }
+  }
+
+  function refreshBiliMetaFromDom() {
+    if (!IS_BILI) return;
+    if (!biliPageMeta.title) {
+      const h1 = document.querySelector('h1.video-title, .video-title, [class*="mediainfo_mediaTitle"]');
+      if (h1 && h1.textContent) biliPageMeta.title = h1.textContent.trim().slice(0, 120);
+    }
+    if (!biliPageMeta.author) {
+      const up = document.querySelector('.up-name, .up-detail-top .name, [class*="upname"]');
+      if (up && up.textContent) biliPageMeta.author = up.textContent.trim().slice(0, 60);
+    }
+  }
+
+  function emitBiliCoverIfPresent(outMedia) {
+    if (!biliPageMeta.cover) return;
+    const origCover = stripBiliImageResizeLocal(biliPageMeta.cover);
+    if (!origCover) return;
+    outMedia.push({
+      url: origCover,
+      mediaType: 'image',
+      isOriginalImage: true,
+      isCover: true,
+      awemeId: (biliPageMeta.bvid || 'bili') + '_cover',
+      title: biliPageMeta.title || document.title.replace(/_哔哩哔哩.*$/, '').trim(),
+      author: biliPageMeta.author || '',
+      cover: origCover,
+      platform: 'bilibili',
+      source: 'api',
+      pageUrl: location.href,
+      referer: location.href,
+      ts: Date.now()
+    });
+  }
+
+  function updateBiliMetaFromVideoData(vd, outMedia) {
+    if (!vd || typeof vd !== 'object') return;
+    if (vd.bvid) biliPageMeta.bvid = String(vd.bvid);
+    if (vd.cid) biliPageMeta.cid = Number(vd.cid) || biliPageMeta.cid;
+    if (vd.title) biliPageMeta.title = String(vd.title).trim();
+    if (vd.pic) biliPageMeta.cover = stripBiliImageResizeLocal(vd.pic);
+    if (vd.duration) biliPageMeta.duration = Number(vd.duration) || biliPageMeta.duration;
+    if (vd.owner && vd.owner.name) biliPageMeta.author = String(vd.owner.name).trim();
+
+    const pIdx = getBiliPartIndex();
+    biliPageMeta.partIndex = pIdx;
+    biliPageMeta.partTitle = '';
+    if (Array.isArray(vd.pages) && vd.pages.length > 1) {
+      const matched = vd.pages.find(function (p) { return p.page === pIdx; }) || vd.pages[0];
+      if (matched) {
+        biliPageMeta.partTitle = matched.part ? String(matched.part).trim() : '';
+        biliPageMeta.cid = Number(matched.cid) || biliPageMeta.cid;
+        biliPageMeta.duration = Number(matched.duration) || biliPageMeta.duration;
+      }
+    }
+    if (outMedia) emitBiliCoverIfPresent(outMedia);
+  }
+
+  function getBiliCombinedTitle() {
+    refreshBiliMetaFromDom();
+    let t = biliPageMeta.title || document.title.replace(/_哔哩哔哩.*$/, '').replace(/-番剧.*$/, '').trim();
+    if (biliPageMeta.partTitle && biliPageMeta.partTitle !== t) {
+      t = t + '_P' + biliPageMeta.partIndex + '_' + biliPageMeta.partTitle;
+    }
+    return t;
+  }
+
+  function extractBiliPlayInfo(playData, outMedia) {
+    if (!playData || typeof playData !== 'object') return;
+    const payload = playData.data || playData.result || playData;
+    if (!payload || typeof payload !== 'object') return;
+    // Bangumi v2 wraps inside video_info
+    const info = payload.video_info && typeof payload.video_info === 'object' ? payload.video_info : payload;
+
+    const title = getBiliCombinedTitle();
+    const author = biliPageMeta.author || '';
+    const cover = biliPageMeta.cover || '';
+    const bvidMatch = location.pathname.match(/(BV[a-zA-Z0-9]+)/);
+    const bvid = biliPageMeta.bvid || (bvidMatch ? bvidMatch[1] : 'bili');
+    const pIdx = biliPageMeta.partIndex || getBiliPartIndex();
+
+    if (info.dash && typeof info.dash === 'object') {
+      const dash = info.dash;
+      const durSec = Number(dash.duration) || Number(info.timelength ? info.timelength / 1000 : 0) || biliPageMeta.duration || 0;
+
+      // Pick best standard AAC audio (30280 > 30232 > 30216)
+      let bestAudio = null;
+      if (Array.isArray(dash.audio) && dash.audio.length) {
+        dash.audio.forEach(function (a) {
+          if (!a) return;
+          const u = upgradeHttps(a.baseUrl || a.base_url || '');
+          if (!u) return;
+          const backups = pickAllUrlsFromArray(a.backupUrl || a.backup_url);
+          const score = (Number(a.id) || 0) * 10000000 + (Number(a.bandwidth) || 0);
+          if (!bestAudio || score > bestAudio.score) {
+            bestAudio = {
+              url: u,
+              fallbackUrls: backups.filter(function (b) { return b !== u; }),
+              bandwidth: Number(a.bandwidth) || 0,
+              score: score
+            };
+          }
+        });
+      }
+
+      if (bestAudio && Array.isArray(dash.video) && dash.video.length) {
+        // Group by (qn, codecid) keeping highest bandwidth per group
+        const grouped = new Map();
+        dash.video.forEach(function (v) {
+          if (!v) return;
+          const u = upgradeHttps(v.baseUrl || v.base_url || '');
+          if (!u) return;
+          const qn = Number(v.id) || 0;
+          const cid = Number(v.codecid) || 7;
+          const bw = Number(v.bandwidth) || 0;
+          const key = qn + '_' + cid;
+          const prev = grouped.get(key);
+          if (!prev || bw > prev.bandwidth) {
+            const backups = pickAllUrlsFromArray(v.backupUrl || v.backup_url);
+            grouped.set(key, {
+              qn: qn,
+              codecid: cid,
+              codec: BILI_CODEC_MAP[cid] || 'H.264',
+              quality: BILI_QN_LABELS[qn] || (v.height ? v.height + 'P' : '未知'),
+              width: Number(v.width) || 0,
+              height: Number(v.height) || 0,
+              bandwidth: bw,
+              url: u,
+              fallbackUrls: backups.filter(function (b) { return b !== u; })
+            });
+          }
+        });
+
+        const all = Array.from(grouped.values());
+        // Sort: highest H.264 first, then highest qn overall, then rest
+        const h264s = all.filter(function (x) { return x.codecid === 7; }).sort(function (a, b) { return b.qn - a.qn || b.bandwidth - a.bandwidth; });
+        const others = all.filter(function (x) { return x.codecid !== 7; }).sort(function (a, b) { return b.qn - a.qn || b.bandwidth - a.bandwidth; });
+        const ordered = [];
+        if (h264s[0]) ordered.push(h264s[0]);
+        others.forEach(function (x) {
+          if (!h264s[0] || x.qn > h264s[0].qn || ordered.length < 3) ordered.push(x);
+        });
+        h264s.slice(1).forEach(function (x) { ordered.push(x); });
+
+        ordered.slice(0, 5).forEach(function (v) {
+          const estSize = durSec > 0 ? Math.round(((v.bandwidth + bestAudio.bandwidth) * durSec) / 8) : 0;
+          outMedia.push({
+            url: v.url,
+            videoFallbackUrls: v.fallbackUrls,
+            audioUrl: bestAudio.url,
+            audioFallbackUrls: bestAudio.fallbackUrls,
+            mediaType: 'dash',
+            codec: v.codec,
+            quality: v.quality,
+            width: v.width,
+            height: v.height,
+            duration: Math.round(durSec * 10) / 10,
+            size: estSize,
+            awemeId: bvid + '_p' + pIdx + '_q' + v.qn + '_' + v.codec,
+            title: title,
+            author: author,
+            cover: cover,
+            platform: 'bilibili',
+            source: 'api',
+            pageUrl: location.href,
+            referer: location.href,
+            ts: Date.now()
+          });
+        });
+        return;
+      }
+    }
+
+    // Direct durl fallback (legacy MP4 / FLV)
+    if (Array.isArray(info.durl) && info.durl.length && info.durl[0].url) {
+      const d = info.durl[0];
+      const u = upgradeHttps(d.url);
+      const backups = pickAllUrlsFromArray(d.backup_url).filter(function (b) { return b !== u; });
+      outMedia.push({
+        url: u,
+        fallbackUrls: backups,
+        mediaType: 'video',
+        codec: 'H.264',
+        quality: BILI_QN_LABELS[Number(info.quality)] || '',
+        size: Number(d.size) || 0,
+        duration: d.length ? Math.round((Number(d.length) / 1000) * 10) / 10 : biliPageMeta.duration || 0,
+        awemeId: bvid + '_p' + pIdx + '_durl',
+        title: title,
+        author: author,
+        cover: cover,
+        platform: 'bilibili',
+        source: 'api',
+        pageUrl: location.href,
+        referer: location.href,
+        ts: Date.now()
+      });
+    }
+  }
+
+  function extractBiliOpus(data, outMedia) {
+    if (!data || typeof data !== 'object') return;
+    const item = (data.data && data.data.item) || data.item || (data.detail && data.detail.modules ? data.detail : null);
+    if (!item || typeof item !== 'object') return;
+
+    let title = '';
+    let author = '';
+    let id = String(item.id_str || item.id || 'opus');
+    const pics = [];
+
+    // Dynamic v1 format
+    if (item.modules) {
+      if (item.modules.module_author && item.modules.module_author.name) {
+        author = String(item.modules.module_author.name).trim();
+      }
+      const dyn = item.modules.module_dynamic;
+      if (dyn && dyn.major) {
+        if (dyn.major.opus) {
+          title = (dyn.major.opus.title || (dyn.major.opus.summary && dyn.major.opus.summary.text) || '').trim().slice(0, 80);
+          if (Array.isArray(dyn.major.opus.pics)) {
+            dyn.major.opus.pics.forEach(function (p) { if (p && p.url) pics.push(p); });
+          }
+        }
+        if (dyn.major.draw && Array.isArray(dyn.major.draw.items)) {
+          dyn.major.draw.items.forEach(function (p) { if (p && p.src) pics.push({ url: p.src, width: p.width, height: p.height }); });
+        }
+      }
+    }
+
+    // Opus __INITIAL_STATE__.detail.modules array format
+    if (Array.isArray(item.modules)) {
+      item.modules.forEach(function (mod) {
+        if (!mod || typeof mod !== 'object') return;
+        if (mod.module_type === 'MODULE_TYPE_TITLE' && mod.module_title && mod.module_title.text) {
+          title = String(mod.module_title.text).trim().slice(0, 80);
+        }
+        if (mod.module_type === 'MODULE_TYPE_AUTHOR' && mod.module_author && mod.module_author.name) {
+          author = String(mod.module_author.name).trim();
+        }
+        if (mod.module_type === 'MODULE_TYPE_CONTENT' && mod.module_content && Array.isArray(mod.module_content.paragraphs)) {
+          mod.module_content.paragraphs.forEach(function (para) {
+            if (para && para.para_type === 2 && para.pic && Array.isArray(para.pic.pics)) {
+              para.pic.pics.forEach(function (p) { if (p && p.url) pics.push(p); });
+            }
+          });
+        }
+      });
+    }
+
+    if (!pics.length) return;
+    if (!title) title = document.title.replace(/_哔哩哔哩.*$/, '').trim();
+
+    pics.forEach(function (p, idx) {
+      const origUrl = stripBiliImageResizeLocal(p.url);
+      if (!origUrl) return;
+      outMedia.push({
+        url: origUrl,
+        mediaType: 'image',
+        isOriginalImage: true,
+        imageIndex: idx,
+        width: Number(p.width) || 0,
+        height: Number(p.height) || 0,
+        awemeId: 'opus_' + id,
+        title: title,
+        author: author,
+        cover: origUrl,
+        platform: 'bilibili',
+        source: 'api',
+        pageUrl: location.href,
+        referer: 'https://www.bilibili.com/',
+        ts: Date.now()
+      });
+    });
+  }
+
+  function scanBiliInitialState() {
+    if (!IS_BILI) return;
+    try {
+      const outMedia = [];
+      const init = window.__INITIAL_STATE__;
+      if (init && typeof init === 'object') {
+        if (init.videoData) {
+          updateBiliMetaFromVideoData(init.videoData, outMedia);
+        }
+        if (init.epInfo && typeof init.epInfo === 'object') {
+          if (init.epInfo.bvid) biliPageMeta.bvid = String(init.epInfo.bvid);
+          if (init.epInfo.cid) biliPageMeta.cid = Number(init.epInfo.cid) || biliPageMeta.cid;
+          const mainTitle = (init.mediaInfo && init.mediaInfo.title) || (init.h1Title || '');
+          const epTitle = init.epInfo.share_copy || init.epInfo.long_title || init.epInfo.titleFormat || '';
+          if (epTitle || mainTitle) biliPageMeta.title = (epTitle || mainTitle).trim();
+          if (init.epInfo.cover) {
+            biliPageMeta.cover = stripBiliImageResizeLocal(init.epInfo.cover);
+            emitBiliCoverIfPresent(outMedia);
+          }
+        }
+        if (init.detail && Array.isArray(init.detail.modules)) {
+          extractBiliOpus({ detail: init.detail }, outMedia);
+        }
+      }
+      if (window.__playinfo__ && typeof window.__playinfo__ === 'object') {
+        extractBiliPlayInfo(window.__playinfo__, outMedia);
+      }
+      if (outMedia.length) emitMediaBatch(outMedia);
+    } catch (_) {}
+  }
+
+  // =========================================================================
+  // 4. GENERIC COMPASS / JINRITEMAI / OCEANENGINE / XINGTU EXTRACTOR
+  // =========================================================================
+  function scanGenericJson(root, outMedia, outHints) {
+    let nodes = 0;
+    const visited = new WeakSet();
+
+    function walk(node, depth, context) {
+      if (!node || typeof node !== 'object' || depth > MAX_DEPTH || nodes > MAX_NODES) return;
+      if (visited.has(node)) return;
+      visited.add(node);
+      nodes++;
+
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length && nodes <= MAX_NODES; i++) {
+          walk(node[i], depth + 1, context);
+        }
+        return;
+      }
+
+      if ((node.aweme_id && (node.video || Array.isArray(node.images))) || node.aweme_info) {
+        if (extractFromAweme(node, outMedia, outHints)) return;
+      }
+
+      const localTitle = pickString(node, TITLE_KEYS) || context.title;
+      const localAuthor = pickAuthor(node) || context.author;
+      const localCover = pickCover(node) || context.cover;
+      const localId = pickId(node) || context.awemeId;
+      const localDuration = normalizeDuration(node.duration || node.video_duration || node.duration_ms) || context.duration;
+      const localWidth = Number(node.width || node.video_width) || context.width;
+      const localHeight = Number(node.height || node.video_height) || context.height;
+      const nextCtx = {
+        title: localTitle,
+        author: localAuthor,
+        cover: localCover,
+        awemeId: localId,
+        duration: localDuration,
+        width: localWidth,
+        height: localHeight
+      };
+
+      if (node.aweme_id || node.item_id || node.video_id || node.vid || node.material_id) {
+        const ownTitle = pickString(node, TITLE_KEYS);
+        if (ownTitle) {
+          outHints.push({
+            awemeId: pickId(node),
+            title: ownTitle,
+            author: pickAuthor(node),
+            cover: pickCover(node),
+            ts: Date.now()
+          });
+        }
+      }
+
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length && nodes <= MAX_NODES; i++) {
+        const key = keys[i];
+        const lowerKey = key.toLowerCase();
+        const val = node[key];
+
+        if (typeof val === 'string') {
+          if ((URL_FIELD_KEYS.has(lowerKey) || isCandidateVideoUrl(val)) && isCandidateVideoUrl(val)) {
+            const cleanUrl = normalizeNoWatermark(val);
+            outMedia.push({
+              url: cleanUrl,
+              mediaType: M3U8_EXT_RE.test(cleanUrl) ? 'm3u8' : 'video',
+              codec: /h265|hevc|bytevc1/i.test(cleanUrl) ? 'HEVC' : '',
+              quality: formatQualityLabel(nextCtx.width, nextCtx.height),
+              width: nextCtx.width || 0,
+              height: nextCtx.height || 0,
+              duration: nextCtx.duration || 0,
+              awemeId: nextCtx.awemeId || '',
+              title: nextCtx.title || '',
+              author: nextCtx.author || '',
+              cover: nextCtx.cover || '',
+              source: 'api',
+              pageUrl: location.href,
+              referer: location.origin + '/',
+              ts: Date.now()
+            });
+          }
+        } else if (val && typeof val === 'object') {
+          if (URL_FIELD_KEYS.has(lowerKey)) {
+            const candidate = pickFirstUrlFromField(val);
+            if (isCandidateVideoUrl(candidate)) {
+              const cleanUrl = normalizeNoWatermark(candidate);
+              outMedia.push({
+                url: cleanUrl,
+                mediaType: M3U8_EXT_RE.test(cleanUrl) ? 'm3u8' : 'video',
+                codec: lowerKey.includes('h264') ? 'H.264' : '',
+                quality: formatQualityLabel(nextCtx.width, nextCtx.height),
+                width: nextCtx.width || 0,
+                height: nextCtx.height || 0,
+                duration: nextCtx.duration || 0,
+                awemeId: nextCtx.awemeId || '',
+                title: nextCtx.title || '',
+                author: nextCtx.author || '',
+                cover: nextCtx.cover || '',
+                source: 'api',
+                pageUrl: location.href,
+                referer: location.origin + '/',
+                ts: Date.now()
+              });
+              continue;
+            }
+          }
+          walk(val, depth + 1, nextCtx);
+        }
+      }
+    }
+
+    walk(root, 0, {
+      title: '',
+      author: '',
+      cover: '',
+      awemeId: '',
+      duration: 0,
+      width: 0,
+      height: 0
+    });
+  }
+
+  function processJsonPayload(reqUrl, data) {
+    if (!data || typeof data !== 'object') return;
+    const urlStr = String(reqUrl || '');
+    const outMedia = [];
+    const outHints = [];
+
+    // Xiaohongshu targeted routing (prevent homepage feed spam)
+    if (IS_XHS) {
+      const items = data.data && Array.isArray(data.data.items) ? data.data.items : [];
+      if (/\/api\/sns\/web\/v\d+\/(?:feed|note)/i.test(urlStr)) {
+        items.forEach(function (it) {
+          if (it) extractXhsNote(it.note_card || it.noteCard || it, true, outMedia, outHints, it.id || it.note_id || '');
+        });
+        if (!outMedia.length && data.data && (data.data.note_card || data.data.noteCard || data.data.video)) {
+          extractXhsNote(data.data.note_card || data.data.noteCard || data.data, true, outMedia, outHints, data.data.id || '');
+        }
+      } else if (/homefeed|search\/notes|user_posted/i.test(urlStr)) {
+        items.forEach(function (it) {
+          if (it) extractXhsNote(it.note_card || it.noteCard || it, false, outMedia, outHints, it.id || it.note_id || '');
+        });
+        const notes = data.data && Array.isArray(data.data.notes) ? data.data.notes : [];
+        notes.forEach(function (n) {
+          extractXhsNote(n, false, outMedia, outHints, n && (n.id || n.note_id || ''));
+        });
+      } else {
+        // Fallback: any non-list XHS JSON response carrying video stream metadata
+        if (items.length) {
+          items.forEach(function (it) {
+            const card = it && (it.note_card || it.noteCard || it);
+            if (card && card.video) extractXhsNote(card, true, outMedia, outHints, it.id || it.note_id || '');
+          });
+        } else if (data.data && (data.data.note_card || data.data.noteCard || data.data.video)) {
+          extractXhsNote(data.data.note_card || data.data.noteCard || data.data, true, outMedia, outHints, data.data.id || '');
+        }
+      }
+      if (outHints.length) emitMetaHints(outHints);
+      if (outMedia.length) emitMediaBatch(outMedia);
+      return;
+    }
+
+    // Bilibili targeted routing
+    if (IS_BILI) {
+      if (/\/x\/web-interface\/(?:wbi\/)?view/i.test(urlStr) && data.data) {
+        updateBiliMetaFromVideoData(data.data, outMedia);
+      } else if (/\/(?:x\/player\/(?:wbi\/)?playurl|pgc\/player\/web\/(?:v2\/)?playurl|pugv\/player\/web\/playurl)/i.test(urlStr)) {
+        extractBiliPlayInfo(data, outMedia);
+      } else if (/\/x\/polymer\/web-dynamic\/v1\/detail/i.test(urlStr)) {
+        extractBiliOpus(data, outMedia);
+      } else if (/\/pgc\/view\/web\/season/i.test(urlStr) && data.result && data.result.cover) {
+        biliPageMeta.title = data.result.title || biliPageMeta.title;
+        biliPageMeta.cover = stripBiliImageResizeLocal(data.result.cover);
+        emitBiliCoverIfPresent(outMedia);
+      }
+      if (outHints.length) emitMetaHints(outHints);
+      if (outMedia.length) emitMediaBatch(outMedia);
+      return;
+    }
+
+    // Douyin + Compass suite
+    if (data.aweme_detail) {
+      extractFromAweme(data.aweme_detail, outMedia, outHints);
+    }
+    if (Array.isArray(data.aweme_list)) {
+      data.aweme_list.forEach(function (a) {
+        extractFromAweme(a, outMedia, outHints);
+      });
+    }
+    if (Array.isArray(data.item_list)) {
+      data.item_list.forEach(function (a) {
+        extractFromAweme(a, outMedia, outHints);
+      });
+    }
+
+    const shouldGenericScan = outMedia.length === 0 || !IS_DOUYIN || MEDIA_HINT_RE.test(urlStr);
+    if (shouldGenericScan) {
+      scanGenericJson(data, outMedia, outHints);
+    }
+
+    if (outHints.length) emitMetaHints(outHints);
+    if (outMedia.length) emitMediaBatch(outMedia);
+  }
+
+  function shouldInspectTextResponse(reqUrl, contentType, text) {
+    if (!text || text.length < 20 || text.length > MAX_JSON_BYTES) return false;
+    const ct = (contentType || '').toLowerCase();
+    const looksJson = ct.includes('json') || ((text[0] === '{' || text[0] === '[') && (!ct || ct.includes('text/plain')));
+    if (!looksJson) return false;
+    if (IS_XHS) {
+      if (/\/api\/sns\/web\/v\d+\/(?:feed|note|homefeed|search\/notes|user_posted)/i.test(reqUrl || '')) return true;
+      return !/homefeed|search\/notes|user_posted/i.test(reqUrl || '') &&
+        /(master_url|masterUrl|origin_video_key|originVideoKey|sns-video-)/i.test(text);
+    }
+    if (IS_BILI) {
+      return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season)/i.test(reqUrl || '');
+    }
+    if (MEDIA_HINT_RE.test(reqUrl || '')) return true;
+    return /douyinvod|play_addr|play_url|video_url|m3u8|aweme_id|mp4_url|bytevcloudapi/i.test(text);
+  }
+
+  // Passive fetch hook
+  if (typeof window.fetch === 'function') {
+    const origFetch = window.fetch;
+    window.fetch = function () {
+      const args = arguments;
+      const promise = origFetch.apply(this, args);
+      try {
+        const rawInput = args[0];
+        const reqUrl = typeof rawInput === 'string'
+          ? rawInput
+          : (rawInput && (rawInput.url || rawInput.href)) || '';
+        promise.then(function (response) {
+          try {
+            if (!response || !response.ok) return;
+            const effectiveUrl = reqUrl || response.url || '';
+            const ct = response.headers ? (response.headers.get('content-type') || '') : '';
+            if (ct && !ct.toLowerCase().includes('json') && !ct.toLowerCase().includes('text/plain')) return;
+            const clone = response.clone();
+            clone.text().then(function (text) {
+              try {
+                if (!shouldInspectTextResponse(effectiveUrl, ct, text)) return;
+                const parsed = JSON.parse(text);
+                processJsonPayload(effectiveUrl, parsed);
+              } catch (_) {}
+            }).catch(function () {});
+          } catch (_) {}
+        }).catch(function () {});
+      } catch (_) {}
+      return promise;
+    };
+  }
+
+  // Passive XMLHttpRequest hook
+  if (typeof XMLHttpRequest === 'function') {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    const xhrUrlMap = new WeakMap();
+
+    XMLHttpRequest.prototype.open = function (method, url) {
+      try {
+        xhrUrlMap.set(this, typeof url === 'string' ? url : String(url || ''));
+      } catch (_) {}
+      return origOpen.apply(this, arguments);
+    };
+
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        const xhr = this;
+        xhr.addEventListener('load', function () {
+          try {
+            if (xhr.status < 200 || xhr.status >= 300) return;
+            const reqUrl = xhrUrlMap.get(xhr) || xhr.responseURL || '';
+            const ct = xhr.getResponseHeader('content-type') || '';
+            if (xhr.responseType === 'json' && xhr.response && typeof xhr.response === 'object') {
+              processJsonPayload(reqUrl, xhr.response);
+              return;
+            }
+            if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
+            const text = xhr.responseText;
+            if (!shouldInspectTextResponse(reqUrl, ct, text)) return;
+            const parsed = JSON.parse(text);
+            processJsonPayload(reqUrl, parsed);
+          } catch (_) {}
+        });
+      } catch (_) {}
+      return origSend.apply(this, arguments);
+    };
+  }
+
+  // SSR parsers
+  function parseRenderData() {
+    if (!IS_DOUYIN && (IS_XHS || IS_BILI)) return;
+    try {
+      const el = document.getElementById('RENDER_DATA');
+      if (!el || !el.textContent) return;
+      const decoded = decodeURIComponent(el.textContent.trim());
+      if (!decoded || decoded.length > MAX_JSON_BYTES) return;
+      const data = JSON.parse(decoded);
+      processJsonPayload(location.href, data);
+    } catch (_) {}
+  }
+
+  function runAllStateScans() {
+    parseRenderData();
+    scanXhsInitialState();
+    scanBiliInitialState();
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window || !event.data) return;
+    if (event.data[READY_FLAG] === true) {
+      flushQueue();
+    } else if (event.data[RESCAN_FLAG] === true) {
+      runAllStateScans();
+    }
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () {
+      runAllStateScans();
+      setTimeout(runAllStateScans, 800);
+    }, { once: true });
+  } else {
+    setTimeout(runAllStateScans, 0);
+    setTimeout(runAllStateScans, 800);
+  }
+
+  // Lightweight SPA navigation hook for XHS & Bilibili
+  let spaTimer = null;
+  function scheduleSpaScan() {
+    if (spaTimer) clearTimeout(spaTimer);
+    spaTimer = setTimeout(function () {
+      spaTimer = null;
+      runAllStateScans();
+    }, 550);
+  }
+
+  if (IS_XHS || IS_BILI) {
+    const origPush = history.pushState;
+    const origReplace = history.replaceState;
+    history.pushState = function () {
+      const res = origPush.apply(this, arguments);
+      scheduleSpaScan();
+      return res;
+    };
+    history.replaceState = function () {
+      const res = origReplace.apply(this, arguments);
+      scheduleSpaScan();
+      return res;
+    };
+    window.addEventListener('popstate', scheduleSpaScan);
+  }
+
+  // Passive MSE / Split-DASH detector
+  const mseMimeMap = new WeakMap();
+  const mseBlobInfoMap = new Map();
+
+  function reportMseInfo(blobUrl, mimeSet) {
+    if (!blobUrl || !mimeSet) return;
+    let hasVideo = false;
+    let hasAudio = false;
+    mimeSet.forEach(function (m) {
+      if (m.startsWith('video/')) hasVideo = true;
+      if (m.startsWith('audio/')) hasAudio = true;
+    });
+    postToBridge('MSE_INFO', {
+      blobUrl: blobUrl,
+      hasVideoBuffer: hasVideo,
+      hasAudioBuffer: hasAudio,
+      isSplitDash: hasVideo && hasAudio,
+      ts: Date.now()
+    });
+  }
+
+  if (typeof window.MediaSource === 'function' && window.MediaSource.prototype.addSourceBuffer) {
+    const origAddSourceBuffer = window.MediaSource.prototype.addSourceBuffer;
+    window.MediaSource.prototype.addSourceBuffer = function (mimeType) {
+      try {
+        let set = mseMimeMap.get(this);
+        if (!set) {
+          set = new Set();
+          mseMimeMap.set(this, set);
+        }
+        const m = String(mimeType || '').toLowerCase();
+        if (m) set.add(m);
+        const knownBlob = mseBlobInfoMap.get(this);
+        if (knownBlob) reportMseInfo(knownBlob, set);
+      } catch (_) {}
+      return origAddSourceBuffer.apply(this, arguments);
+    };
+  }
+
+  if (typeof URL === 'function' && typeof URL.createObjectURL === 'function') {
+    const origCreateObjectURL = URL.createObjectURL;
+    URL.createObjectURL = function (obj) {
+      const result = origCreateObjectURL.apply(this, arguments);
+      try {
+        if (typeof window.MediaSource === 'function' && obj instanceof window.MediaSource) {
+          mseBlobInfoMap.set(obj, result);
+          let set = mseMimeMap.get(obj);
+          if (!set) {
+            set = new Set();
+            mseMimeMap.set(obj, set);
+          }
+          reportMseInfo(result, set);
+        }
+      } catch (_) {}
+      return result;
+    };
+  }
+})();

@@ -1,0 +1,79 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "111",
+  "name": "视频助手",
+  "short_name": "视频助手",
+  "version": "1.2.0",
+  "description": "支持抖音、抖音电商罗盘/抖店/百应/千川/星图、小红书（无水印视频/原图图集/实况图）及 B站（多清晰度无损合成 MP4/原图动态与封面）一键下载。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "视频助手 - 多平台视频与原图下载",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "permissions": [
+    "webRequest",
+    "downloads",
+    "storage",
+    "tabs",
+    "offscreen",
+    "declarativeNetRequest",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.douyin.com/*",
+        "*://*.iesdouyin.com/*",
+        "*://*.jinritemai.com/*",
+        "*://*.doudian.com/*",
+        "*://*.oceanengine.com/*",
+        "*://*.xingtu.cn/*",
+        "*://*.xiaohongshu.com/*",
+        "*://*.xhslink.com/*",
+        "*://*.bilibili.com/*",
+        "*://*.b23.tv/*"
+      ],
+      "js": [
+        "src/injected.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.douyin.com/*",
+        "*://*.iesdouyin.com/*",
+        "*://*.jinritemai.com/*",
+        "*://*.doudian.com/*",
+        "*://*.oceanengine.com/*",
+        "*://*.xingtu.cn/*",
+        "*://*.xiaohongshu.com/*",
+        "*://*.xhslink.com/*",
+        "*://*.bilibili.com/*",
+        "*://*.b23.tv/*"
+      ],
+      "js": [
+        "src/shared.js",
+        "src/content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
