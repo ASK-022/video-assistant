@@ -260,7 +260,7 @@ function notifyTabMediaUpdated(tabId, immediate) {
   tabNotifyTimers[tabId] = setTimeout(function () {
     delete tabNotifyTimers[tabId];
     sendTabMediaUpdateNow(tabId);
-  }, 120);
+  }, 40);
 }
 
 function notifyActiveVideoUpdated(tabId) {
@@ -582,7 +582,7 @@ function addOrMergeMedia(tabId, incoming) {
   return true;
 }
 
-// Network request sniffer (scoped by default for zero overhead on unrelated websites)
+// Network request sniffer (scoped to video/Compass CDNs by default; excludes bilivideo/xhscdn to avoid unnecessary SW wakeups)
 const MEDIA_SNIFF_URL_PATTERNS = [
   '*://*.douyinvod.com/*',
   '*://*.bytevcloudapi.com/*',
@@ -595,10 +595,6 @@ const MEDIA_SNIFF_URL_PATTERNS = [
   '*://*.bytedtos.com/*',
   '*://*.amemv.com/*',
   '*://*.pstatp.com/*',
-  '*://*.xhscdn.com/*',
-  '*://*.xhscdn.net/*',
-  '*://*.bilivideo.com/*',
-  '*://*.bilivideo.cn/*',
   '*://*.akamaized.net/*',
   '*://*.szbdyd.com/*',
   '*://*.jinritemai.com/*',
@@ -610,6 +606,35 @@ const MEDIA_SNIFF_URL_PATTERNS = [
 ];
 const ALL_HTTP_URL_PATTERNS = ['http://*/*', 'https://*/*'];
 let currentWebRequestMode = '';
+
+function shouldFastSkipSniff(tabId, url) {
+  if (!url) return true;
+  if (S.isLikelyImageOrStaticUrl(url)) return true;
+  const cachedTab = tabUrlMap[tabId];
+  if (!cachedTab || !cachedTab.url) return false;
+  if (cachedSettings && !S.isSupportedPageUrl(cachedTab.url) && !cachedSettings.universalSniff) return true;
+  const tabParsed = S.safeParseUrl(cachedTab.url);
+  if (!tabParsed) return false;
+  const tabHost = tabParsed.hostname;
+  if (S.isBiliHost(tabHost) && S.isM4sUrl(url)) return true;
+  const isM3u8 = S.isM3u8Url(url);
+  if (!isM3u8) {
+    const routeKey = getTabRouteKey(cachedTab.url);
+    const routeId = getRouteEntityId(routeKey);
+    if (S.isDouyinHost(tabHost)) {
+      if (!routeId) return true;
+      const list = tabMedia[tabId];
+      if (list && list.some(function (it) {
+        return it.source === 'api' &&
+          (it.mediaType === 'video' || it.mediaType === 'dash') &&
+          (!it.awemeId || String(it.awemeId) === routeId);
+      })) return true;
+    } else if (S.isXhsHost(tabHost) && !routeId) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function pruneReqCache() {
   if (reqHeadersCache.size <= 200) return;
@@ -634,7 +659,7 @@ function getHeaderValue(headers, targetName) {
 
 function onBeforeSendHeadersHandler(details) {
   if (!details || details.tabId < 0) return;
-  if (!details.url || S.isLikelyImageOrStaticUrl(details.url)) return;
+  if (shouldFastSkipSniff(details.tabId, details.url)) return;
   pruneReqCache();
   reqHeadersCache.set(details.requestId, {
     referer: getHeaderValue(details.requestHeaders, 'referer'),
@@ -646,12 +671,15 @@ function onBeforeSendHeadersHandler(details) {
 }
 
 function onHeadersReceivedHandler(details) {
-    if (!details || details.tabId < 0) return;
-    if (details.statusCode !== 200 && details.statusCode !== 206) return;
+  if (!details || details.tabId < 0) return;
+  if (details.statusCode !== 200 && details.statusCode !== 206) return;
 
-    const url = details.url || '';
-    if (!/^https?:\/\//i.test(url)) return;
-    if (S.isLikelyImageOrStaticUrl(url)) return;
+  const url = details.url || '';
+  if (!/^https?:\/\//i.test(url)) return;
+  if (shouldFastSkipSniff(details.tabId, url)) {
+    reqHeadersCache.delete(details.requestId);
+    return;
+  }
 
     const reqMeta = reqHeadersCache.get(details.requestId);
     reqHeadersCache.delete(details.requestId);

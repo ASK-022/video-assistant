@@ -402,18 +402,6 @@
 
   let anyMediaEmittedSinceRoute = false;
 
-  function scheduleIdleWork(fn, timeoutMs) {
-    if (typeof window.requestIdleCallback === 'function') {
-      window.requestIdleCallback(function () {
-        try { fn(); } catch (_) {}
-      }, { timeout: timeoutMs || 80 });
-    } else {
-      setTimeout(function () {
-        try { fn(); } catch (_) {}
-      }, 0);
-    }
-  }
-
   function emitMediaBatch(items, forceEmit) {
     if (!items || !items.length) return;
     const fresh = [];
@@ -1993,6 +1981,8 @@
   }
 
   const NOISE_API_RE = /(?:slardar|mon\.zijieapi|mcs\.snssdk|log_pb|\/monitor\/|telemetry|beacon|heartbeat|abtest|\/comment\/|\/dm\/|danmaku|\/im\/|\/notice|\/unread|data\.bilibili\.com|cm\.bilibili\.com|\/x\/report|\/x\/click-interface|\/api\/sns\/web\/v\d+\/(?:comment|like|collect|unread|notification)|\/aweme\/v\d+\/web\/(?:im|notice|emoji|seo|general\/search\/sug|commit\/item\/digg|user\/following|relation\/))/i;
+  const MEDIA_CDN_HOST_RE = /(?:douyinvod\.com|bytevcloudapi\.com|zjcdn\.com|ixigua\.com|volccdn\.com|volces\.com|douyinpic\.com|byteimg\.com|xhscdn\.com|xhscdn\.net|bilivideo\.com|bilivideo\.cn|hdslb\.com)/i;
+  const BINARY_MEDIA_EXT_RE = /\.(?:mp4|m4s|m4a|ts|webm|mov|flv|mkv|jpg|jpeg|png|webp|gif|avif|heic|mp3|aac|ogg|woff2?|ttf|css|js|mjs)(\?|#|$)/i;
   const DOUYIN_USER_ONLY_API_RE = /\/aweme\/v\d+\/web\/(?:aweme\/(?:post|favorite|listcollection)|history\/read|user\/profile\/self)/i;
 
   function isOnDouyinUserPage() {
@@ -2002,6 +1992,7 @@
   function shouldPrecheckNetworkUrl(reqUrl) {
     const u = String(reqUrl || '');
     if (!u) return true;
+    if (MEDIA_CDN_HOST_RE.test(u) || BINARY_MEDIA_EXT_RE.test(u)) return false;
     if (NOISE_API_RE.test(u)) return false;
     if (IS_BILI) {
       return /(playurl|web-interface\/(?:wbi\/)?view|web-dynamic\/v1\/detail|pgc\/view\/web\/season)/i.test(u);
@@ -2011,12 +2002,12 @@
     }
     if (IS_DOUYIN) {
       if (!isOnDouyinUserPage() && DOUYIN_USER_ONLY_API_RE.test(u)) return false;
-      return /\/aweme\/|\/feed|\/detail|\/post|\/mix|\/search|\/jingxuan|\/tab\/|\/module\/|\/video|\/item|\/webcast|\/recommend|\/channel/i.test(u);
+      return /\/aweme\/|\/tab\/feed|\/feed\/|\/detail|\/mix\/|\/search\/|\/jingxuan|\/module\/|\/webcast\/|\/recommend|\/channel/i.test(u);
     }
     return true;
   }
 
-  // Passive fetch hook
+  // Passive fetch hook (strictly avoids cloning opaque or binary video streams)
   if (typeof window.fetch === 'function') {
     const origFetch = window.fetch;
     window.fetch = function () {
@@ -2031,18 +2022,21 @@
         promise.then(function (response) {
           try {
             if (!response || !response.ok) return;
+            if (response.type === 'opaque' || response.type === 'opaqueredirect') return;
             const effectiveUrl = reqUrl || response.url || '';
             if (!shouldPrecheckNetworkUrl(effectiveUrl)) return;
-            const ct = response.headers ? (response.headers.get('content-type') || '') : '';
-            if (ct && !ct.toLowerCase().includes('json') && !ct.toLowerCase().includes('text/plain')) return;
+            const cl = response.headers ? parseInt(response.headers.get('content-length') || '0', 10) : 0;
+            if (cl > MAX_JSON_BYTES) return;
+            const ct = response.headers ? (response.headers.get('content-type') || '').toLowerCase() : '';
+            const isJsonCt = ct.includes('json') || ct.includes('text/plain');
+            if (ct && !isJsonCt) return;
+            if (!ct && !MEDIA_HINT_RE.test(effectiveUrl)) return;
             const clone = response.clone();
             clone.text().then(function (text) {
               try {
                 if (!shouldInspectTextResponse(effectiveUrl, ct, text)) return;
-                scheduleIdleWork(function () {
-                  const parsed = JSON.parse(text);
-                  processJsonPayload(effectiveUrl, parsed);
-                }, 80);
+                const parsed = JSON.parse(text);
+                processJsonPayload(effectiveUrl, parsed);
               } catch (_) {}
             }).catch(function () {});
           } catch (_) {}
@@ -2075,17 +2069,14 @@
             if (!shouldPrecheckNetworkUrl(reqUrl)) return;
             const ct = xhr.getResponseHeader('content-type') || '';
             if (xhr.responseType === 'json' && xhr.response && typeof xhr.response === 'object') {
-              const respObj = xhr.response;
-              scheduleIdleWork(function () { processJsonPayload(reqUrl, respObj); }, 80);
+              processJsonPayload(reqUrl, xhr.response);
               return;
             }
             if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
             const text = xhr.responseText;
             if (!shouldInspectTextResponse(reqUrl, ct, text)) return;
-            scheduleIdleWork(function () {
-              const parsed = JSON.parse(text);
-              processJsonPayload(reqUrl, parsed);
-            }, 80);
+            const parsed = JSON.parse(text);
+            processJsonPayload(reqUrl, parsed);
           } catch (_) {}
         });
       } catch (_) {}
@@ -2644,15 +2635,15 @@
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', function () {
-      scheduleIdleWork(runAllStateScans, 120);
+      runAllStateScans();
       setTimeout(function () {
-        if (!anyMediaEmittedSinceRoute) scheduleIdleWork(runAllStateScans, 120);
+        if (!anyMediaEmittedSinceRoute) runAllStateScans();
       }, 800);
     }, { once: true });
   } else {
-    scheduleIdleWork(runAllStateScans, 120);
+    setTimeout(runAllStateScans, 0);
     setTimeout(function () {
-      if (!anyMediaEmittedSinceRoute) scheduleIdleWork(runAllStateScans, 120);
+      if (!anyMediaEmittedSinceRoute) runAllStateScans();
     }, 800);
   }
 
@@ -2683,7 +2674,7 @@
     window.addEventListener('popstate', scheduleSpaScan);
   }
 
-  // Passive MSE / Split-DASH detector (WeakMap prevents retaining native MediaSource decode buffers)
+  // Passive MSE / Split-DASH detector (WeakMap avoids retaining MediaSource decode buffers)
   const mseMimeMap = new WeakMap();
   const mseBlobInfoMap = new WeakMap();
 
