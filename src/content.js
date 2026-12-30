@@ -13,6 +13,7 @@
   const INSPECT_VIDEO_FLAG = '__dyCompassDlInspectVideo';
   const IS_TOP_FRAME = window === window.top;
 
+  const liveVideos = document.getElementsByTagName('video');
   let currentSettings = Object.assign({}, S.DEFAULT_SETTINGS);
   let tabMediaCache = [];
   let tabMediaVersion = 0;
@@ -24,6 +25,8 @@
   let vidSeq = 1;
   let lastReportedActiveKey = '';
   let lastInspectTs = 0;
+  let lastHoverCheckTs = 0;
+  let clickRescanTimer = null;
   let drawerSearch = '';
   let drawerFilter = 'all'; // 'all' | 'video' | 'image'
   let pillTimer = null;
@@ -32,10 +35,9 @@
   let isPointerOnPill = false;
   let pillLock = null;
   let pillVisible = false;
-  let lastPillStyle = { display: 'none', top: '', right: '', cls: '', label: '', title: '' };
+  let lastPillStyle = { display: 'none', transform: '', cls: '', label: '', title: '' };
   let pillRafId = 0;
   let pillGeomOnly = true;
-  let mutationDebounceTimer = null;
   let activePillState = null; // null | { text, kind }
   let currentPillMode = 'video'; // 'video' | 'images'
   let drawerOpen = false;
@@ -78,6 +80,10 @@
     } else if (data.type === 'META_HINT' && Array.isArray(data.payload) && data.payload.length) {
       safeSendMessage({ action: 'REPORT_META_HINT', hints: data.payload });
     } else if (data.type === 'MSE_INFO' && data.payload && data.payload.blobUrl) {
+      if (mseInfoByBlob.size >= 30) {
+        const oldest = mseInfoByBlob.keys().next().value;
+        if (oldest !== undefined) mseInfoByBlob.delete(oldest);
+      }
       mseInfoByBlob.set(data.payload.blobUrl, data.payload);
       safeSendMessage({ action: 'REPORT_MSE_INFO', info: data.payload });
     } else if (data.type === 'ACTIVE_VIDEO_RESOLVED' && data.payload) {
@@ -280,14 +286,40 @@
     return '';
   }
 
+  function scanSingleDomVideo(v) {
+    if (!v || v.tagName !== 'VIDEO') return;
+    const src = getVideoDirectSrc(v);
+    if (!src) return;
+    if (S.isBiliHost(location.hostname) && S.isM4sUrl(src)) return;
+    const dedup = 'v|' + src.split('?')[0];
+    if (lastDomReportKeys.has(dedup)) return;
+    lastDomReportKeys.add(dedup);
+    if (lastDomReportKeys.size > 400) lastDomReportKeys.clear();
+    safeSendMessage({
+      action: 'REPORT_MEDIA',
+      items: [{
+        url: src,
+        mediaType: S.isM3u8Url(src) ? 'm3u8' : 'video',
+        width: v.videoWidth || 0,
+        height: v.videoHeight || 0,
+        duration: Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 10) / 10 : 0,
+        cover: v.poster || '',
+        title: findNearbyTitle(v),
+        source: 'dom',
+        pageUrl: location.href,
+        referer: location.origin + '/',
+        ts: Date.now()
+      }]
+    });
+  }
+
   function scanDomVideos() {
-    const videos = document.querySelectorAll('video');
     const items = [];
     let visibleCount = 0;
     let playingCount = 0;
 
-    for (let i = 0; i < videos.length; i++) {
-      const v = videos[i];
+    for (let i = 0; i < liveVideos.length; i++) {
+      const v = liveVideos[i];
       const rect = v.getBoundingClientRect();
       if (rect.width >= 100 && rect.height >= 80) visibleCount++;
       if (!v.paused && !v.ended && v.readyState >= 2) playingCount++;
@@ -318,7 +350,7 @@
     if (items.length) {
       safeSendMessage({ action: 'REPORT_MEDIA', items: items });
     }
-    return { total: videos.length, visible: visibleCount, playing: playingCount, isRecording: !!mediaRecorder };
+    return { total: liveVideos.length, visible: visibleCount, playing: playingCount, isRecording: !!mediaRecorder };
   }
 
   // DOM fallback scanner for original images (XHS note modal / Bilibili Opus & Read)
@@ -406,16 +438,15 @@
   }
 
   function pickBestVideoElement() {
-    const videos = Array.from(document.querySelectorAll('video'));
-    if (!videos.length) return null;
+    if (!liveVideos.length) return null;
 
     let best = null;
     let bestScore = -1;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    for (let i = 0; i < videos.length; i++) {
-      const v = videos[i];
+    for (let i = 0; i < liveVideos.length; i++) {
+      const v = liveVideos[i];
       const rect = v.getBoundingClientRect();
       if (rect.width < 120 || rect.height < 90) continue;
       const visibleW = Math.min(rect.right, vw) - Math.max(rect.left, 0);
@@ -605,16 +636,23 @@
       cancelAnimationFrame(pillRafId);
       pillRafId = 0;
     }
+    if (clickRescanTimer) {
+      clearTimeout(clickRescanTimer);
+      clickRescanTimer = null;
+    }
     isPointerOnPill = false;
     pillLock = null;
     pillVisible = false;
-    lastPillStyle = { display: 'none', top: '', right: '', cls: '', label: '', title: '' };
+    lastPillStyle = { display: 'none', transform: '', cls: '', label: '', title: '' };
     hostEl = null;
     shadowRoot = null;
     pillBtn = null;
     badgeWrap = null;
     badgeCountEl = null;
     drawerEl = null;
+    drawerTitleEl = null;
+    drawerSearchEl = null;
+    drawerTabsEl = null;
     drawerListEl = null;
   }
 
@@ -635,6 +673,8 @@
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
       .pill {
         position: fixed;
+        top: 0;
+        right: 0;
         display: none;
         align-items: center;
         gap: 6px;
@@ -652,6 +692,7 @@
         transition: background .15s ease, border-color .15s ease;
         user-select: none;
         white-space: nowrap;
+        will-change: transform;
         contain: layout style paint;
       }
       .pill:hover {
@@ -965,98 +1006,104 @@
 
       badgeWrap.appendChild(badge);
       shadowRoot.appendChild(badgeWrap);
-
-      drawerEl = document.createElement('div');
-      drawerEl.className = 'drawer';
-      const dHead = document.createElement('div');
-      dHead.className = 'drawer-head';
-      drawerTitleEl = document.createElement('span');
-      drawerTitleEl.textContent = '视频助手 · 已捕获 0';
-
-      const dHeadActions = document.createElement('div');
-      dHeadActions.className = 'drawer-head-actions';
-      const dRescan = document.createElement('button');
-      dRescan.type = 'button';
-      dRescan.className = 'drawer-icon-btn';
-      dRescan.title = '重新扫描当前页面';
-      dRescan.textContent = '↻';
-      dRescan.addEventListener('click', function () {
-        triggerMainRescan();
-        requestVideoInspect(activeHoverVideo || pickBestVideoElement());
-        scanDomVideos();
-        scanDomImages();
-        scanPerformanceResources();
-        setTimeout(function () {
-          safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
-            if (res && Array.isArray(res.items)) {
-              tabMediaCache = res.items;
-              tabMediaVersion++;
-            }
-            renderDrawerList();
-          });
-        }, 260);
-      });
-
-      const dClose = document.createElement('button');
-      dClose.type = 'button';
-      dClose.className = 'drawer-icon-btn';
-      dClose.title = '关闭';
-      dClose.textContent = '×';
-      dClose.addEventListener('click', function () {
-        drawerOpen = false;
-        drawerEl.classList.remove('open');
-        updateEdgeBadge();
-      });
-      dHeadActions.appendChild(dRescan);
-      dHeadActions.appendChild(dClose);
-      dHead.appendChild(drawerTitleEl);
-      dHead.appendChild(dHeadActions);
-
-      const dToolbar = document.createElement('div');
-      dToolbar.className = 'drawer-toolbar';
-      drawerSearchEl = document.createElement('input');
-      drawerSearchEl.type = 'text';
-      drawerSearchEl.className = 'drawer-search';
-      drawerSearchEl.placeholder = '搜索当前页视频 / 作者...';
-      drawerSearchEl.addEventListener('input', function () {
-        drawerSearch = drawerSearchEl.value || '';
-        renderDrawerList();
-      });
-
-      drawerTabsEl = document.createElement('div');
-      drawerTabsEl.className = 'drawer-tabs';
-      [
-        { key: 'all', label: '全部' },
-        { key: 'video', label: '视频' },
-        { key: 'image', label: '原图' }
-      ].forEach(function (def) {
-        const tb = document.createElement('button');
-        tb.type = 'button';
-        tb.className = 'drawer-tab' + (drawerFilter === def.key ? ' active' : '');
-        tb.setAttribute('data-filter', def.key);
-        tb.textContent = def.label;
-        tb.addEventListener('click', function () {
-          drawerFilter = def.key;
-          drawerTabsEl.querySelectorAll('.drawer-tab').forEach(function (b) {
-            b.classList.toggle('active', b.getAttribute('data-filter') === drawerFilter);
-          });
-          renderDrawerList();
-        });
-        drawerTabsEl.appendChild(tb);
-      });
-      dToolbar.appendChild(drawerSearchEl);
-      dToolbar.appendChild(drawerTabsEl);
-
-      drawerListEl = document.createElement('div');
-      drawerListEl.className = 'drawer-list';
-      drawerEl.appendChild(dHead);
-      drawerEl.appendChild(dToolbar);
-      drawerEl.appendChild(drawerListEl);
-      shadowRoot.appendChild(drawerEl);
     }
 
     document.documentElement.appendChild(hostEl);
     return true;
+  }
+
+  function ensureDrawerUi() {
+    if (!IS_TOP_FRAME || !shadowRoot) return null;
+    if (drawerEl) return drawerEl;
+
+    drawerEl = document.createElement('div');
+    drawerEl.className = 'drawer';
+    const dHead = document.createElement('div');
+    dHead.className = 'drawer-head';
+    drawerTitleEl = document.createElement('span');
+    drawerTitleEl.textContent = '视频助手 · 已捕获 0';
+
+    const dHeadActions = document.createElement('div');
+    dHeadActions.className = 'drawer-head-actions';
+    const dRescan = document.createElement('button');
+    dRescan.type = 'button';
+    dRescan.className = 'drawer-icon-btn';
+    dRescan.title = '重新扫描当前页面';
+    dRescan.textContent = '↻';
+    dRescan.addEventListener('click', function () {
+      triggerMainRescan();
+      requestVideoInspect(activeHoverVideo || pickBestVideoElement());
+      scanDomVideos();
+      scanDomImages();
+      scanPerformanceResources();
+      setTimeout(function () {
+        safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
+          if (res && Array.isArray(res.items)) {
+            tabMediaCache = res.items;
+            tabMediaVersion++;
+          }
+          renderDrawerList();
+        });
+      }, 260);
+    });
+
+    const dClose = document.createElement('button');
+    dClose.type = 'button';
+    dClose.className = 'drawer-icon-btn';
+    dClose.title = '关闭';
+    dClose.textContent = '×';
+    dClose.addEventListener('click', function () {
+      drawerOpen = false;
+      drawerEl.classList.remove('open');
+      updateEdgeBadge();
+    });
+    dHeadActions.appendChild(dRescan);
+    dHeadActions.appendChild(dClose);
+    dHead.appendChild(drawerTitleEl);
+    dHead.appendChild(dHeadActions);
+
+    const dToolbar = document.createElement('div');
+    dToolbar.className = 'drawer-toolbar';
+    drawerSearchEl = document.createElement('input');
+    drawerSearchEl.type = 'text';
+    drawerSearchEl.className = 'drawer-search';
+    drawerSearchEl.placeholder = '搜索当前页视频 / 作者...';
+    drawerSearchEl.addEventListener('input', function () {
+      drawerSearch = drawerSearchEl.value || '';
+      renderDrawerList();
+    });
+
+    drawerTabsEl = document.createElement('div');
+    drawerTabsEl.className = 'drawer-tabs';
+    [
+      { key: 'all', label: '全部' },
+      { key: 'video', label: '视频' },
+      { key: 'image', label: '原图' }
+    ].forEach(function (def) {
+      const tb = document.createElement('button');
+      tb.type = 'button';
+      tb.className = 'drawer-tab' + (drawerFilter === def.key ? ' active' : '');
+      tb.setAttribute('data-filter', def.key);
+      tb.textContent = def.label;
+      tb.addEventListener('click', function () {
+        drawerFilter = def.key;
+        drawerTabsEl.querySelectorAll('.drawer-tab').forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-filter') === drawerFilter);
+        });
+        renderDrawerList();
+      });
+      drawerTabsEl.appendChild(tb);
+    });
+    dToolbar.appendChild(drawerSearchEl);
+    dToolbar.appendChild(drawerTabsEl);
+
+    drawerListEl = document.createElement('div');
+    drawerListEl.className = 'drawer-list';
+    drawerEl.appendChild(dHead);
+    drawerEl.appendChild(dToolbar);
+    drawerEl.appendChild(drawerListEl);
+    shadowRoot.appendChild(drawerEl);
+    return drawerEl;
   }
 
   function setPillFeedback(text, kind, durationMs) {
@@ -1312,20 +1359,16 @@
     }
   }
 
-  function applyPillVisual(display, top, right, cls, labelText, titleText) {
+  function applyPillVisual(display, transformStr, cls, labelText, titleText) {
     if (!pillBtn) return;
     if (lastPillStyle.cls !== cls) {
       pillBtn.className = cls;
       lastPillStyle.cls = cls;
     }
     if (display !== 'none') {
-      if (top && lastPillStyle.top !== top) {
-        pillBtn.style.top = top;
-        lastPillStyle.top = top;
-      }
-      if (right && lastPillStyle.right !== right) {
-        pillBtn.style.right = right;
-        lastPillStyle.right = right;
+      if (transformStr && lastPillStyle.transform !== transformStr) {
+        pillBtn.style.transform = transformStr;
+        lastPillStyle.transform = transformStr;
       }
       if (lastPillStyle.label !== labelText) {
         const label = pillBtn.querySelector('.label');
@@ -1344,6 +1387,10 @@
     pillVisible = display !== 'none';
   }
 
+  function makePillTransform(topNum, rightNum) {
+    return 'translate3d(' + (-rightNum) + 'px,' + topNum + 'px,0)';
+  }
+
   function updateFloatingPillNow(geomOnly) {
     if (!ensureFloatingUi() || !pillBtn) return;
 
@@ -1359,7 +1406,26 @@
         cls = 'pill' + (activePillState.kind ? ' ' + activePillState.kind : '');
         labelText = activePillState.text;
       }
-      applyPillVisual('inline-flex', pillLock.top, pillLock.right, cls, labelText, pillLock.titleText || '');
+      applyPillVisual('inline-flex', pillLock.transform, cls, labelText, pillLock.titleText || '');
+      return;
+    }
+
+    // Ultra-fast O(1) scroll/resize path: reposition locked video via GPU translate3d only
+    if (geomOnly && pillLock && pillLock.mode === 'video' && pillLock.videoEl && pillLock.videoEl.isConnected && !mediaRecorder && !activePillState) {
+      const rect = pillLock.videoEl.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (rect.width < 120 || rect.height < 90 || rect.bottom < 40 || rect.top > vh - 40) {
+        if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
+        pillLock = null;
+        applyPillVisual('none', '', 'pill', '', '');
+        return;
+      }
+      const topNum = Math.round(Math.max(8, Math.min(vh - 42, rect.top + 10)));
+      const rightNum = Math.round(Math.max(8, Math.min(vw - 135, vw - rect.right + 10)));
+      const tf = makePillTransform(topNum, rightNum);
+      pillLock.transform = tf;
+      applyPillVisual('inline-flex', tf, pillLock.pillClass, pillLock.labelText, pillLock.titleText);
       return;
     }
 
@@ -1372,7 +1438,7 @@
         if (!isPointerOnPill) {
           if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
           pillLock = null;
-          applyPillVisual('none', '', '', 'pill', '', '');
+          applyPillVisual('none', '', 'pill', '', '');
         }
         return;
       }
@@ -1382,8 +1448,9 @@
         pillHideTimer = null;
       }
       currentPillMode = 'video';
-      const topPx = Math.round(Math.max(8, Math.min(vh - 42, rect.top + 10))) + 'px';
-      const rightPx = Math.round(Math.max(8, Math.min(vw - 135, vw - rect.right + 10))) + 'px';
+      const topNum = Math.round(Math.max(8, Math.min(vh - 42, rect.top + 10)));
+      const rightNum = Math.round(Math.max(8, Math.min(vw - 135, vw - rect.right + 10)));
+      const tf = makePillTransform(topNum, rightNum);
 
       let cls = 'pill';
       let labelText = '⬇ 下载视频';
@@ -1422,14 +1489,13 @@
         videoEl: video,
         hint: (geomOnly && pillLock && pillLock.videoEl === video && pillLock.hint) ? pillLock.hint : getActiveVideoHint(video),
         matchedItem: matchedItem,
-        top: topPx,
-        right: rightPx,
+        transform: tf,
         labelText: labelText,
         pillClass: cls,
         titleText: titleText,
         lastSeenTs: Date.now()
       };
-      applyPillVisual('inline-flex', topPx, rightPx, cls, labelText, titleText);
+      applyPillVisual('inline-flex', tf, cls, labelText, titleText);
       return;
     }
 
@@ -1442,8 +1508,9 @@
       const rect = viewer.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const topPx = Math.round(Math.max(12, Math.min(vh - 46, rect.top + 12))) + 'px';
-      const rightPx = Math.round(Math.max(12, Math.min(vw - 150, vw - rect.right + 12))) + 'px';
+      const topNum = Math.round(Math.max(12, Math.min(vh - 46, rect.top + 12)));
+      const rightNum = Math.round(Math.max(12, Math.min(vw - 150, vw - rect.right + 12)));
+      const tf = makePillTransform(topNum, rightNum);
       let cls = 'pill images';
       let labelText = '⬇ 下载原图 (' + imgCount + '张)';
       if (activePillState) {
@@ -1455,14 +1522,13 @@
         videoEl: null,
         hint: null,
         matchedItem: null,
-        top: topPx,
-        right: rightPx,
+        transform: tf,
         labelText: labelText,
         pillClass: cls,
         titleText: labelText,
         lastSeenTs: Date.now()
       };
-      applyPillVisual('inline-flex', topPx, rightPx, cls, labelText, labelText);
+      applyPillVisual('inline-flex', tf, cls, labelText, labelText);
       return;
     }
 
@@ -1473,7 +1539,7 @@
           pillHideTimer = null;
           if (!isPointerOnPill && !pickBestVideoElement()) {
             pillLock = null;
-            applyPillVisual('none', '', '', 'pill', '', '');
+            applyPillVisual('none', '', 'pill', '', '');
           }
         }, PILL_HIDE_GRACE_MS);
       }
@@ -1483,12 +1549,12 @@
     if (!isPointerOnPill) {
       if (pillHideTimer) { clearTimeout(pillHideTimer); pillHideTimer = null; }
       pillLock = null;
-      applyPillVisual('none', '', '', 'pill', '', '');
+      applyPillVisual('none', '', 'pill', '', '');
     }
   }
 
   function schedulePillUpdate(geomOnly) {
-    if (geomOnly && !pillVisible && !activeHoverVideo) return;
+    if (geomOnly && !pillVisible) return;
     if (!geomOnly) pillGeomOnly = false;
     if (pillRafId) return;
     pillRafId = requestAnimationFrame(function () {
@@ -1659,7 +1725,9 @@
   }
 
   function toggleDrawer() {
-    if (!drawerEl) return;
+    if (!ensureFloatingUi()) return;
+    const el = ensureDrawerUi();
+    if (!el) return;
     drawerOpen = !drawerOpen;
     if (drawerOpen) {
       requestVideoInspect(activeHoverVideo || pickBestVideoElement());
@@ -1670,48 +1738,69 @@
         }
         renderDrawerList();
       });
-      drawerEl.classList.add('open');
+      el.classList.add('open');
     } else {
-      drawerEl.classList.remove('open');
+      el.classList.remove('open');
     }
     updateEdgeBadge();
   }
 
   function refreshTabState() {
-    safeSendMessage({ action: 'GET_SETTINGS' }, function (res) {
-      if (res && res.settings) {
-        currentSettings = Object.assign({}, S.DEFAULT_SETTINGS, res.settings);
-        if (!S.shouldShowFloatingUi(location.href, currentSettings)) {
-          removeFloatingUi();
-          return;
-        }
-        ensureFloatingUi();
-        updateFloatingPill();
-        updateEdgeBadge();
-      }
-    });
     safeSendMessage({ action: 'GET_TAB_MEDIA' }, function (res) {
-      if (res && Array.isArray(res.items)) {
+      if (!res) return;
+      if (res.settings) {
+        currentSettings = Object.assign({}, S.DEFAULT_SETTINGS, res.settings);
+      }
+      if (Array.isArray(res.items)) {
         tabMediaCache = res.items;
         tabMediaVersion++;
-        updateEdgeBadge();
-        updateFloatingPill();
+      }
+      if (!S.shouldShowFloatingUi(location.href, currentSettings)) {
+        removeFloatingUi();
+        return;
+      }
+      ensureFloatingUi();
+      updateEdgeBadge();
+      if (liveVideos.length > 0 || getPostImageCount() > 0) {
+        schedulePillUpdate(false);
       }
     });
+  }
+
+  function findVideoUnderEventTarget(target) {
+    if (!liveVideos.length || !target || target.nodeType !== 1) return null;
+    if (target.tagName === 'VIDEO') return target;
+    const maxCheck = Math.min(liveVideos.length, 8);
+    for (let i = 0; i < maxCheck; i++) {
+      const v = liveVideos[i];
+      let p = v.parentElement;
+      for (let d = 0; d < 4 && p && p !== document.body; d++) {
+        if (p.getElementsByTagName('video').length >= 2) break;
+        if (p.contains(target)) return v;
+        p = p.parentElement;
+      }
+    }
+    return null;
   }
 
   document.addEventListener('mouseover', function (e) {
     if (!e.target) return;
     if (hostEl && (e.target === hostEl || hostEl.contains(e.target))) return;
-    let v = null;
-    if (e.target.tagName === 'VIDEO') {
-      v = e.target;
-    } else if (typeof e.target.closest === 'function') {
-      const inner = e.target.closest('[class*="player"],[class*="video"],[class*="Video"],[role="dialog"]');
-      if (inner) v = inner.querySelector('video');
+    if (liveVideos.length === 0) {
+      if (pillVisible && !isPointerOnPill) schedulePillUpdate(false);
+      return;
     }
-    if (!v) return;
     const now = Date.now();
+    if (e.target.tagName !== 'VIDEO' && now - lastHoverCheckTs < 80) return;
+    lastHoverCheckTs = now;
+
+    const v = findVideoUnderEventTarget(e.target);
+    if (!v) {
+      if (pillVisible && !isPointerOnPill && activeHoverVideo && !activeHoverVideo.isConnected) {
+        schedulePillUpdate(false);
+      }
+      return;
+    }
     const needsInspect = v !== activeHoverVideo || (!(v.dataset && v.dataset.vaAwemeId) && now - lastInspectTs > 1200);
     if (!needsInspect) return;
     activeHoverVideo = v;
@@ -1728,6 +1817,31 @@
       schedulePillUpdate(false);
     }
   }, true);
+
+  document.addEventListener('loadstart', function (e) {
+    if (e.target && e.target.tagName === 'VIDEO') {
+      scanSingleDomVideo(e.target);
+      schedulePillUpdate(false);
+    }
+  }, true);
+
+  document.addEventListener('loadedmetadata', function (e) {
+    if (e.target && e.target.tagName === 'VIDEO') {
+      scanSingleDomVideo(e.target);
+      schedulePillUpdate(false);
+    }
+  }, true);
+
+  document.addEventListener('click', function (e) {
+    if (hostEl && e.target && (e.target === hostEl || hostEl.contains(e.target))) return;
+    const host = (location.hostname || '').toLowerCase();
+    if (!liveVideos.length && !pillVisible && !S.isXhsHost(host) && !S.isCompassSuiteHost(host)) return;
+    if (clickRescanTimer) clearTimeout(clickRescanTimer);
+    clickRescanTimer = setTimeout(function () {
+      clickRescanTimer = null;
+      schedulePillUpdate(false);
+    }, 300);
+  }, { passive: true, capture: true });
 
   window.addEventListener('scroll', function () { schedulePillUpdate(true); }, { passive: true, capture: true });
   window.addEventListener('resize', function () { schedulePillUpdate(true); }, { passive: true });
@@ -1819,60 +1933,14 @@
 
   function startObservers() {
     refreshTabState();
-    scanDomVideos();
-    scanDomImages();
-    scanPerformanceResources();
-
-    const observer = new MutationObserver(function (mutations) {
-      let relevant = false;
-      for (let i = 0; i < mutations.length; i++) {
-        const m = mutations[i];
-        if (hostEl && (m.target === hostEl || hostEl.contains(m.target))) continue;
-        const added = m.addedNodes;
-        for (let j = 0; j < added.length; j++) {
-          const n = added[j];
-          if (n && n.nodeType === 1 && (n.tagName === 'VIDEO' || n.tagName === 'IMG' || n.childElementCount > 0)) {
-            relevant = true;
-            break;
-          }
-        }
-        if (relevant) break;
-        const removed = m.removedNodes;
-        for (let j = 0; j < removed.length; j++) {
-          const n = removed[j];
-          if (n && n.nodeType === 1 && (n.tagName === 'VIDEO' || n.childElementCount > 0)) {
-            relevant = true;
-            break;
-          }
-        }
-        if (relevant) break;
-      }
-      if (!relevant) return;
-      if (mutationDebounceTimer) return;
-      mutationDebounceTimer = setTimeout(function () {
-        mutationDebounceTimer = null;
-        schedulePillUpdate(false);
-      }, 180);
-    });
-    if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true });
+    if (liveVideos.length > 0) {
+      scanDomVideos();
+      schedulePillUpdate(false);
     }
-
-    setInterval(function () {
-      if (document.hidden) return;
-      const host = (location.hostname || '').toLowerCase();
-      const isMajor = S.isDouyinHost(host) || S.isBiliHost(host) || S.isXhsHost(host);
-      const hasVideo = document.getElementsByTagName('video').length > 0;
-      const activeNeedsMeta = activeHoverVideo && activeHoverVideo.isConnected && !(activeHoverVideo.dataset && activeHoverVideo.dataset.vaAwemeId);
-      if (!isMajor || tabMediaCache.length === 0 || activeNeedsMeta) {
-        scanDomVideos();
-        scanDomImages();
-        scanPerformanceResources();
-      }
-      if (hasVideo || pillVisible) {
-        schedulePillUpdate(false);
-      }
-    }, 5000);
+    const host = (location.hostname || '').toLowerCase();
+    if (S.isXhsHost(host) || S.isBiliHost(host)) {
+      scanDomImages();
+    }
   }
 
   if (document.readyState === 'loading') {

@@ -179,6 +179,7 @@ function saveSettings(partial) {
       next.minVideoSizeKB = Math.max(0, parseInt(next.minVideoSizeKB, 10) || 100);
     }
     cachedSettings = next;
+    registerWebRequestListeners(!!next.universalSniff);
     return new Promise(function (resolve) {
       chrome.storage.local.set({ settings: next }, function () {
         chrome.tabs.query({}, function (tabs) {
@@ -228,8 +229,9 @@ function updateBadge(tabId) {
   } catch (_) {}
 }
 
-function notifyTabMediaUpdated(tabId) {
-  updateBadge(tabId);
+const tabNotifyTimers = {};
+
+function sendTabMediaUpdateNow(tabId) {
   const items = tabMedia[tabId] || [];
   const activeVideo = tabActiveVideo[tabId] || null;
   try {
@@ -242,6 +244,23 @@ function notifyTabMediaUpdated(tabId) {
       void chrome.runtime.lastError;
     });
   } catch (_) {}
+}
+
+function notifyTabMediaUpdated(tabId, immediate) {
+  updateBadge(tabId);
+  if (immediate) {
+    if (tabNotifyTimers[tabId]) {
+      clearTimeout(tabNotifyTimers[tabId]);
+      delete tabNotifyTimers[tabId];
+    }
+    sendTabMediaUpdateNow(tabId);
+    return;
+  }
+  if (tabNotifyTimers[tabId]) return;
+  tabNotifyTimers[tabId] = setTimeout(function () {
+    delete tabNotifyTimers[tabId];
+    sendTabMediaUpdateNow(tabId);
+  }, 120);
 }
 
 function notifyActiveVideoUpdated(tabId) {
@@ -290,6 +309,10 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabSplitCandidates[tabId];
   delete tabActiveVideo[tabId];
   delete tabUrlMap[tabId];
+  if (tabNotifyTimers[tabId]) {
+    clearTimeout(tabNotifyTimers[tabId]);
+    delete tabNotifyTimers[tabId];
+  }
   schedulePersist();
 });
 
@@ -327,7 +350,7 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
       delete tabLastAudioTs[tabId];
       delete tabSplitCandidates[tabId];
       delete tabActiveVideo[tabId];
-      notifyTabMediaUpdated(tabId);
+      notifyTabMediaUpdated(tabId, true);
     }
     tabOriginMap[tabId] = parsed.origin;
     tabRouteKeyMap[tabId] = nextRouteKey;
@@ -559,12 +582,40 @@ function addOrMergeMedia(tabId, incoming) {
   return true;
 }
 
-// Network request sniffer
+// Network request sniffer (scoped by default for zero overhead on unrelated websites)
+const MEDIA_SNIFF_URL_PATTERNS = [
+  '*://*.douyinvod.com/*',
+  '*://*.bytevcloudapi.com/*',
+  '*://*.zjcdn.com/*',
+  '*://*.snssdk.com/*',
+  '*://*.ixigua.com/*',
+  '*://*.volccdn.com/*',
+  '*://*.volces.com/*',
+  '*://*.ecombdimg.com/*',
+  '*://*.bytedtos.com/*',
+  '*://*.amemv.com/*',
+  '*://*.pstatp.com/*',
+  '*://*.xhscdn.com/*',
+  '*://*.xhscdn.net/*',
+  '*://*.bilivideo.com/*',
+  '*://*.bilivideo.cn/*',
+  '*://*.akamaized.net/*',
+  '*://*.szbdyd.com/*',
+  '*://*.jinritemai.com/*',
+  '*://*.doudian.com/*',
+  '*://*.oceanengine.com/*',
+  '*://*.xingtu.cn/*',
+  '*://*/*.mp4*',
+  '*://*/*.m3u8*'
+];
+const ALL_HTTP_URL_PATTERNS = ['http://*/*', 'https://*/*'];
+let currentWebRequestMode = '';
+
 function pruneReqCache() {
-  const cutoff = Date.now() - 60000;
-  if (reqHeadersCache.size <= 1000) return;
+  if (reqHeadersCache.size <= 200) return;
+  const cutoff = Date.now() - 20000;
   for (const [key, val] of reqHeadersCache.entries()) {
-    if (val.ts < cutoff || reqHeadersCache.size > 1000) {
+    if (val.ts < cutoff || reqHeadersCache.size > 200) {
       reqHeadersCache.delete(key);
     }
   }
@@ -581,25 +632,20 @@ function getHeaderValue(headers, targetName) {
   return '';
 }
 
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  function (details) {
-    if (!details || details.tabId < 0) return;
-    if (!details.url || S.isLikelyImageOrStaticUrl(details.url)) return;
-    pruneReqCache();
-    reqHeadersCache.set(details.requestId, {
-      referer: getHeaderValue(details.requestHeaders, 'referer'),
-      origin: getHeaderValue(details.requestHeaders, 'origin'),
-      url: details.url,
-      tabId: details.tabId,
-      ts: Date.now()
-    });
-  },
-  { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] },
-  ['requestHeaders', 'extraHeaders']
-);
+function onBeforeSendHeadersHandler(details) {
+  if (!details || details.tabId < 0) return;
+  if (!details.url || S.isLikelyImageOrStaticUrl(details.url)) return;
+  pruneReqCache();
+  reqHeadersCache.set(details.requestId, {
+    referer: getHeaderValue(details.requestHeaders, 'referer'),
+    origin: getHeaderValue(details.requestHeaders, 'origin'),
+    url: details.url,
+    tabId: details.tabId,
+    ts: Date.now()
+  });
+}
 
-chrome.webRequest.onHeadersReceived.addListener(
-  function (details) {
+function onHeadersReceivedHandler(details) {
     if (!details || details.tabId < 0) return;
     if (details.statusCode !== 200 && details.statusCode !== 206) return;
 
@@ -804,10 +850,36 @@ chrome.webRequest.onHeadersReceived.addListener(
         });
       }
     });
-  },
-  { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] },
-  ['responseHeaders', 'extraHeaders']
-);
+}
+
+function registerWebRequestListeners(universalMode) {
+  const targetMode = universalMode ? 'all' : 'scoped';
+  if (currentWebRequestMode === targetMode) return;
+  try {
+    chrome.webRequest.onBeforeSendHeaders.removeListener(onBeforeSendHeadersHandler);
+    chrome.webRequest.onHeadersReceived.removeListener(onHeadersReceivedHandler);
+  } catch (_) {}
+  const filter = {
+    urls: universalMode ? ALL_HTTP_URL_PATTERNS : MEDIA_SNIFF_URL_PATTERNS,
+    types: ['media', 'xmlhttprequest', 'other']
+  };
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersHandler,
+    filter,
+    ['requestHeaders', 'extraHeaders']
+  );
+  chrome.webRequest.onHeadersReceived.addListener(
+    onHeadersReceivedHandler,
+    filter,
+    ['responseHeaders', 'extraHeaders']
+  );
+  currentWebRequestMode = targetMode;
+}
+
+registerWebRequestListeners(false);
+getSettings().then(function (s) {
+  if (s && s.universalSniff) registerWebRequestListeners(true);
+});
 
 // Offscreen document & DNR Referer rules
 async function ensureOffscreenDocument() {
@@ -1441,7 +1513,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
         delete tabLastAudioTs[tid];
         delete tabActiveVideo[tid];
         schedulePersist();
-        notifyTabMediaUpdated(tid);
+        notifyTabMediaUpdated(tid, true);
       }
       sendResponse({ ok: true });
     });

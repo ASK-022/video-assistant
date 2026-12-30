@@ -3,7 +3,7 @@
   "minimum_chrome_version": "111",
   "name": "视频助手",
   "short_name": "视频助手",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "支持抖音、抖音电商罗盘/抖店/百应/千川/星图、小红书（无水印视频/原图图集/实况图）及 B站（多清晰度无损合成 MP4/原图动态与封面）一键下载。",
   "icons": {
     "16": "icons/icon16.png",
@@ -39,10 +39,6 @@
       "matches": [
         "*://*.douyin.com/*",
         "*://*.iesdouyin.com/*",
-        "*://*.jinritemai.com/*",
-        "*://*.doudian.com/*",
-        "*://*.oceanengine.com/*",
-        "*://*.xingtu.cn/*",
         "*://*.xiaohongshu.com/*",
         "*://*.xhslink.com/*",
         "*://*.bilibili.com/*",
@@ -53,20 +49,44 @@
       ],
       "world": "MAIN",
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": false
     },
     {
       "matches": [
         "*://*.douyin.com/*",
         "*://*.iesdouyin.com/*",
-        "*://*.jinritemai.com/*",
-        "*://*.doudian.com/*",
-        "*://*.oceanengine.com/*",
-        "*://*.xingtu.cn/*",
         "*://*.xiaohongshu.com/*",
         "*://*.xhslink.com/*",
         "*://*.bilibili.com/*",
         "*://*.b23.tv/*"
+      ],
+      "js": [
+        "src/shared.js",
+        "src/content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.jinritemai.com/*",
+        "*://*.doudian.com/*",
+        "*://*.oceanengine.com/*",
+        "*://*.xingtu.cn/*"
+      ],
+      "js": [
+        "src/injected.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.jinritemai.com/*",
+        "*://*.doudian.com/*",
+        "*://*.oceanengine.com/*",
+        "*://*.xingtu.cn/*"
       ],
       "js": [
         "src/shared.js",

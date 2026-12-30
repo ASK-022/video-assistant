@@ -400,6 +400,20 @@
     }
   }
 
+  let anyMediaEmittedSinceRoute = false;
+
+  function scheduleIdleWork(fn, timeoutMs) {
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(function () {
+        try { fn(); } catch (_) {}
+      }, { timeout: timeoutMs || 80 });
+    } else {
+      setTimeout(function () {
+        try { fn(); } catch (_) {}
+      }, 0);
+    }
+  }
+
   function emitMediaBatch(items, forceEmit) {
     if (!items || !items.length) return;
     const fresh = [];
@@ -417,6 +431,7 @@
       fresh.push(item);
     }
     if (fresh.length) {
+      anyMediaEmittedSinceRoute = true;
       postToBridge('API_MEDIA', fresh);
     }
   }
@@ -1950,8 +1965,8 @@
     }
 
     const onDouyinDetail = IS_DOUYIN && !!getDouyinDetailId();
-    // Skip generic scan on Douyin detail pages so sidebar/related payloads never leak
-    const shouldGenericScan = !onDouyinDetail && (outMedia.length === 0 || !IS_DOUYIN || MEDIA_HINT_RE.test(urlStr));
+    // Skip redundant 6000-node generic scan on Douyin when structured extractor already extracted media
+    const shouldGenericScan = !IS_DOUYIN || (!onDouyinDetail && outMedia.length === 0);
     if (shouldGenericScan) {
       scanGenericJson(data, outMedia, outHints);
     }
@@ -1977,7 +1992,7 @@
     return /douyinvod|play_addr|play_url|video_url|m3u8|aweme_id|mp4_url|bytevcloudapi/i.test(text);
   }
 
-  const NOISE_API_RE = /(?:slardar|mon\.zijieapi|mcs\.snssdk|log_pb|\/monitor\/|telemetry|beacon|heartbeat|abtest|\/comment\/|\/dm\/|danmaku|\/im\/|\/notice|\/unread|data\.bilibili\.com|cm\.bilibili\.com|\/x\/report|\/x\/click-interface|\/api\/sns\/web\/v\d+\/(?:comment|like|collect|unread|notification))/i;
+  const NOISE_API_RE = /(?:slardar|mon\.zijieapi|mcs\.snssdk|log_pb|\/monitor\/|telemetry|beacon|heartbeat|abtest|\/comment\/|\/dm\/|danmaku|\/im\/|\/notice|\/unread|data\.bilibili\.com|cm\.bilibili\.com|\/x\/report|\/x\/click-interface|\/api\/sns\/web\/v\d+\/(?:comment|like|collect|unread|notification)|\/aweme\/v\d+\/web\/(?:im|notice|emoji|seo|general\/search\/sug|commit\/item\/digg|user\/following|relation\/))/i;
   const DOUYIN_USER_ONLY_API_RE = /\/aweme\/v\d+\/web\/(?:aweme\/(?:post|favorite|listcollection)|history\/read|user\/profile\/self)/i;
 
   function isOnDouyinUserPage() {
@@ -2024,8 +2039,10 @@
             clone.text().then(function (text) {
               try {
                 if (!shouldInspectTextResponse(effectiveUrl, ct, text)) return;
-                const parsed = JSON.parse(text);
-                processJsonPayload(effectiveUrl, parsed);
+                scheduleIdleWork(function () {
+                  const parsed = JSON.parse(text);
+                  processJsonPayload(effectiveUrl, parsed);
+                }, 80);
               } catch (_) {}
             }).catch(function () {});
           } catch (_) {}
@@ -2058,14 +2075,17 @@
             if (!shouldPrecheckNetworkUrl(reqUrl)) return;
             const ct = xhr.getResponseHeader('content-type') || '';
             if (xhr.responseType === 'json' && xhr.response && typeof xhr.response === 'object') {
-              processJsonPayload(reqUrl, xhr.response);
+              const respObj = xhr.response;
+              scheduleIdleWork(function () { processJsonPayload(reqUrl, respObj); }, 80);
               return;
             }
             if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
             const text = xhr.responseText;
             if (!shouldInspectTextResponse(reqUrl, ct, text)) return;
-            const parsed = JSON.parse(text);
-            processJsonPayload(reqUrl, parsed);
+            scheduleIdleWork(function () {
+              const parsed = JSON.parse(text);
+              processJsonPayload(reqUrl, parsed);
+            }, 80);
           } catch (_) {}
         });
       } catch (_) {}
@@ -2569,6 +2589,7 @@
     if (sig === lastRouteSignature) return;
     lastRouteSignature = sig;
     lastResolvedVideoEl = null;
+    anyMediaEmittedSinceRoute = false;
     emittedUrls.clear();
     emittedMetaKeys.clear();
     if (IS_DOUYIN) {
@@ -2623,12 +2644,16 @@
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', function () {
-      runAllStateScans();
-      setTimeout(runAllStateScans, 800);
+      scheduleIdleWork(runAllStateScans, 120);
+      setTimeout(function () {
+        if (!anyMediaEmittedSinceRoute) scheduleIdleWork(runAllStateScans, 120);
+      }, 800);
     }, { once: true });
   } else {
-    setTimeout(runAllStateScans, 0);
-    setTimeout(runAllStateScans, 800);
+    scheduleIdleWork(runAllStateScans, 120);
+    setTimeout(function () {
+      if (!anyMediaEmittedSinceRoute) scheduleIdleWork(runAllStateScans, 120);
+    }, 800);
   }
 
   // Lightweight SPA navigation hook for XHS & Bilibili
@@ -2658,9 +2683,9 @@
     window.addEventListener('popstate', scheduleSpaScan);
   }
 
-  // Passive MSE / Split-DASH detector
+  // Passive MSE / Split-DASH detector (WeakMap prevents retaining native MediaSource decode buffers)
   const mseMimeMap = new WeakMap();
-  const mseBlobInfoMap = new Map();
+  const mseBlobInfoMap = new WeakMap();
 
   function reportMseInfo(blobUrl, mimeSet) {
     if (!blobUrl || !mimeSet) return;
