@@ -19,7 +19,9 @@ Chrome / Edge（Manifest V3，111+）多平台视频与图文原图下载浏览�
 
 ## 核心特性
 
-- **纯 JS 零依赖无损 MP4 封装引擎**（`src/mp4muxer.js`）：直接在浏览器本地将 B站 `.m4s` 视频轨与音频轨重封装为标准交错 MP4（含 `stts` / `ctts` / `stss` / `stsc` / `stsz` / `stco` / `co64` 与 B 帧 `edts/elst`），音画同步，无二次压缩。
+- **DOM 级精准绑定（1:1 对应当前播放视频）**：在抖音精选/推荐/搜索与小红书瀑布流中直接读取 `<video>` 绑定的 React Fiber / Vue 3 组件状态与卡片链接，配合 `video_model` 解析与标题匹配，点击哪张卡片就精准下载哪条视频，杜绝标题张冠李戴与未归属嗅探碎片。
+- **置顶「当前视频」快捷抽屉与弹窗**：侧边快速抽屉与工具栏弹窗均支持缩略图、时长、搜索、分类筛选，并自动将当前悬停或正在播放的视频高亮置顶。
+- **纯 JS 零依赖无损 MP4 封装引擎**（`src/mp4muxer.js`）：直接在浏览器本地将 B站 / 抖音 `.m4s` 视频轨与音频轨重封装为标准交错 MP4（含 `stts` / `ctts` / `stss` / `stsc` / `stsz` / `stco` / `co64` 与 B 帧 `edts/elst`），音画同步，无二次压缩。
 - **动态防盗链 Referer 注入**：基于 `declarativeNetRequest` 会话规则自动携带并回退重试 `Referer`，有效规避 CDN 403。
 - **WebP 原图自动转 PNG**：下载 WebP 原图时默认自动无损转为 PNG，方便剪映 / PS 直接使用（可在设置中关闭）。
 - **内置流媒体录制兜底**：遇纯加密 `blob:` 或音画分离流时，支持边播边录导出带声音的视频。
@@ -47,7 +49,7 @@ Chrome / Edge（Manifest V3，111+）多平台视频与图文原图下载浏览�
 ├── src/
 │   ├── shared.js       # 域名识别、原图链转换、文件名规则与公共工具
 │   ├── mp4muxer.js     # 纯 JS ISO-BMFF 双轨 fMP4 无损重封装引擎
-│   ├── injected.js     # MAIN 世界接口 / SSR / Vue 状态拦截
+│   ├── injected.js     # MAIN 世界 React Fiber / Vue 3 / 接口 / SSR 状态拦截
 │   ├── content.js      # 页面桥接、悬浮下载按钮、快速抽屉与录屏兜底
 │   ├── background.js   # Service Worker、网络嗅探、DNR Referer 与下载队列
 │   ├── offscreen.html  # Offscreen 下载宿主页面

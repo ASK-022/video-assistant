@@ -9,6 +9,7 @@
     siteLabel: '检测中',
     isSupported: false,
     items: [],
+    activeVideo: null,
     settings: Object.assign({}, S.DEFAULT_SETTINGS),
     selectedIds: new Set(),
     progressByItemId: {},
@@ -76,9 +77,40 @@
     });
   }
 
+  function normalizeTitleForMatch(s) {
+    if (!s || typeof s !== 'string') return '';
+    return s
+      .toLowerCase()
+      .replace(/#[^\s#]+/g, '')
+      .replace(/[\s\p{P}\p{S}_]+/gu, '');
+  }
+
+  function isItemActive(item) {
+    const av = state.activeVideo;
+    if (!av || !item) return false;
+    if (item.mediaType === 'image' || item.mediaType === 'audio') return false;
+    const aid = av.awemeId ? String(av.awemeId) : '';
+    const cid = av.currentNoteId ? String(av.currentNoteId) : '';
+    if (item.awemeId) {
+      const itemId = String(item.awemeId);
+      if (aid && (itemId === aid || itemId.startsWith(aid + '_'))) return true;
+      if (cid && (itemId === cid || itemId.startsWith(cid + '_'))) return true;
+    }
+    if (av.title) {
+      const normAv = normalizeTitleForMatch(av.title);
+      const normItem = normalizeTitleForMatch(item.title || item.hintTitle || '');
+      if (normAv.length >= 6 && normItem.length >= 6) {
+        if (normItem.includes(normAv) || normAv.includes(normItem) || normItem.slice(0, 10) === normAv.slice(0, 10)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function getVisibleItems() {
     const q = state.search.trim().toLowerCase();
-    return state.items.filter(function (it) {
+    const filtered = state.items.filter(function (it) {
       if (it.mediaType === 'audio') return false;
       if (state.category === 'video' && it.mediaType !== 'video' && it.mediaType !== 'dash') return false;
       if (state.category === 'm3u8' && it.mediaType !== 'm3u8') return false;
@@ -89,6 +121,17 @@
       }
       return true;
     });
+
+    if (state.activeVideo && !q && state.category !== 'image') {
+      const activeList = [];
+      const restList = [];
+      filtered.forEach(function (it) {
+        if (isItemActive(it)) activeList.push(it);
+        else restList.push(it);
+      });
+      if (activeList.length) return activeList.concat(restList);
+    }
+    return filtered;
   }
 
   function updateHeader() {
@@ -166,8 +209,9 @@
   }
 
   function renderCard(item) {
+    const activeMatch = isItemActive(item);
     const card = document.createElement('div');
-    card.className = 'card';
+    card.className = 'card' + (activeMatch ? ' is-active' : '');
 
     const top = document.createElement('div');
     top.className = 'card-top';
@@ -219,6 +263,9 @@
 
     const badges = document.createElement('div');
     badges.className = 'badges';
+    if (activeMatch) {
+      badges.appendChild(makeBadge('当前视频', 'current'));
+    }
     if (item.mediaType === 'dash') {
       const dashLabel = item.platform === 'bilibili' ? 'B站合成MP4' : (item.platform === 'douyin' ? '抖音合成MP4' : '音画合成MP4');
       badges.appendChild(makeBadge(dashLabel, 'dash'));
@@ -362,6 +409,7 @@
       state.siteLabel = res.siteLabel || '未知页面';
       state.isSupported = !!res.isSupported;
       state.items = Array.isArray(res.items) ? res.items : [];
+      state.activeVideo = res.activeVideo || null;
       state.settings = Object.assign({}, S.DEFAULT_SETTINGS, res.settings || {});
 
       if (res.activeDownloads && typeof res.activeDownloads === 'object') {
@@ -375,6 +423,13 @@
       render();
 
       if (state.tabId) {
+        chrome.tabs.sendMessage(state.tabId, { action: 'GET_ACTIVE_VIDEO_CONTEXT' }, function (ctx) {
+          if (chrome.runtime.lastError || !ctx || !ctx.activeVideo) return;
+          if (ctx.activeVideo.awemeId || ctx.activeVideo.currentNoteId || ctx.activeVideo.title) {
+            state.activeVideo = ctx.activeVideo;
+            render();
+          }
+        });
         chrome.tabs.sendMessage(state.tabId, { action: 'GET_RECORD_STATE' }, function (rec) {
           if (chrome.runtime.lastError || !rec) return;
           state.isRecording = !!rec.recording;
@@ -511,6 +566,10 @@
     if (!msg || !msg.action) return;
     if (msg.action === 'TAB_MEDIA_UPDATED' && msg.tabId === state.tabId) {
       state.items = Array.isArray(msg.items) ? msg.items : [];
+      if (msg.activeVideo !== undefined) state.activeVideo = msg.activeVideo;
+      render();
+    } else if (msg.action === 'ACTIVE_VIDEO_UPDATED' && msg.tabId === state.tabId) {
+      state.activeVideo = msg.activeVideo || null;
       render();
     } else if (msg.action === 'DOWNLOAD_PROGRESS' && msg.itemId) {
       state.progressByItemId[msg.itemId] = msg;

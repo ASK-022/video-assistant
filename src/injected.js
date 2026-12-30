@@ -7,15 +7,19 @@
   const BRIDGE_FLAG = '__dyCompassDl';
   const READY_FLAG = '__dyCompassDlBridgeReady';
   const RESCAN_FLAG = '__dyCompassDlRescan';
+  const INSPECT_VIDEO_FLAG = '__dyCompassDlInspectVideo';
   const MAX_QUEUE = 120;
   const MAX_JSON_BYTES = 5 * 1024 * 1024;
   const MAX_DEPTH = 12;
   const MAX_NODES = 6000;
+  const MAX_AWEME_CACHE = 400;
 
   let bridgeReady = false;
   const pendingQueue = [];
   const emittedUrls = new Set();
   const emittedMetaKeys = new Set();
+  const awemeCache = new Map();
+  let lastRouteSignature = (location.pathname || '') + '|' + (location.search || '');
 
   const HOST = (location.hostname || '').toLowerCase();
   const IS_XHS = HOST === 'xiaohongshu.com' || HOST.endsWith('.xiaohongshu.com') || HOST === 'xhslink.com' || HOST.endsWith('.xhslink.com');
@@ -390,7 +394,7 @@
     }
   }
 
-  function emitMediaBatch(items) {
+  function emitMediaBatch(items, forceEmit) {
     if (!items || !items.length) return;
     const fresh = [];
     for (let i = 0; i < items.length; i++) {
@@ -401,7 +405,7 @@
         (item.platform || '') + '|' +
         (item.mediaType === 'dash' || item.mediaType === 'image' ? (item.awemeId || '') + '|' + (item.imageIndex !== undefined ? item.imageIndex : '') + '|' : '') +
         dedupEmitKey(item.url);
-      if (emittedUrls.has(key)) continue;
+      if (!forceEmit && emittedUrls.has(key)) continue;
       if (emittedUrls.size > 2000) emittedUrls.clear();
       emittedUrls.add(key);
       fresh.push(item);
@@ -466,30 +470,166 @@
     return '';
   }
 
-  function extractDouyinPlayUrl(addr) {
-    if (!addr) return '';
-    if (typeof addr === 'string') return normalizeNoWatermark(addr);
+  function decodeMaybeBase64Url(str) {
+    if (typeof str !== 'string') return '';
+    const s = str.trim();
+    if (!s) return '';
+    if (isHttpUrl(s)) return s;
+    if (/^[A-Za-z0-9+/=_-]{24,}$/.test(s)) {
+      try {
+        const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = atob(b64);
+        if (isHttpUrl(decoded)) return decoded;
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  function extractDouyinUrlList(addr) {
+    const out = [];
+    const push = function (raw) {
+      const u = normalizeNoWatermark(decodeMaybeBase64Url(raw));
+      if (u && out.indexOf(u) === -1) out.push(u);
+    };
+    if (!addr) return out;
+    if (typeof addr === 'string') {
+      push(addr);
+      return out;
+    }
     if (Array.isArray(addr)) {
       for (let i = 0; i < addr.length; i++) {
         const entry = addr[i];
-        if (typeof entry === 'string' && isHttpUrl(entry)) return normalizeNoWatermark(entry);
-        if (entry && typeof entry === 'object' && typeof entry.src === 'string' && isHttpUrl(entry.src)) {
-          return normalizeNoWatermark(entry.src);
-        }
+        if (typeof entry === 'string') push(entry);
+        else if (entry && typeof entry === 'object' && typeof entry.src === 'string') push(entry.src);
+        else if (entry && typeof entry === 'object' && typeof entry.url === 'string') push(entry.url);
       }
-      return '';
+      return out;
     }
     if (typeof addr === 'object') {
       const list = addr.url_list || addr.urlList;
       if (Array.isArray(list)) {
-        for (let i = 0; i < list.length; i++) {
-          if (typeof list[i] === 'string' && isHttpUrl(list[i])) return normalizeNoWatermark(list[i]);
+        for (let i = 0; i < list.length; i++) push(list[i]);
+      }
+      if (typeof addr.src === 'string') push(addr.src);
+      if (typeof addr.url === 'string') push(addr.url);
+      if (typeof addr.main_url === 'string') push(addr.main_url);
+      if (typeof addr.backup_url_1 === 'string') push(addr.backup_url_1);
+      if (typeof addr.backup_url_2 === 'string') push(addr.backup_url_2);
+    }
+    return out;
+  }
+
+  function extractDouyinPlayUrl(addr) {
+    const list = extractDouyinUrlList(addr);
+    return list.length ? list[0] : '';
+  }
+
+  function cacheAwemeObject(awemeId, obj) {
+    if (!awemeId || !obj || typeof obj !== 'object') return;
+    const id = String(awemeId);
+    if (awemeCache.has(id)) awemeCache.delete(id);
+    awemeCache.set(id, obj);
+    if (awemeCache.size > MAX_AWEME_CACHE) {
+      const oldest = awemeCache.keys().next().value;
+      if (oldest !== undefined) awemeCache.delete(oldest);
+    }
+  }
+
+  function parseDouyinVideoModel(v) {
+    const out = { progH264: null, progAny: null, dashH264: null, dashAny: null, dashAudio: '', dashAudioFallbacks: [] };
+    if (!v || !v.video_model) return out;
+    let vm = v.video_model;
+    if (typeof vm === 'string') {
+      try { vm = JSON.parse(vm); } catch (_) { return out; }
+    }
+    if (!vm || typeof vm !== 'object') return out;
+
+    const consider = function (bucket, cand) {
+      if (!cand || !cand.url) return;
+      if (!out[bucket] || cand.score > out[bucket].score) out[bucket] = cand;
+    };
+
+    const pickModelUrls = function (entry) {
+      const urls = [];
+      const add = function (raw) {
+        const u = normalizeNoWatermark(decodeMaybeBase64Url(raw));
+        if (u && urls.indexOf(u) === -1) urls.push(u);
+      };
+      add(entry.main_url || entry.mainUrl);
+      add(entry.backup_url_1 || entry.backupUrl1);
+      add(entry.backup_url_2 || entry.backupUrl2);
+      add(entry.backup_url_3 || entry.backupUrl3);
+      add(entry.url);
+      return urls;
+    };
+
+    if (vm.video_list && typeof vm.video_list === 'object') {
+      const entries = Array.isArray(vm.video_list) ? vm.video_list : Object.values(vm.video_list);
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e || typeof e !== 'object') continue;
+        const urls = pickModelUrls(e);
+        if (!urls.length) continue;
+        const codecRaw = String(e.codec_type || e.codecType || '').toLowerCase();
+        const isHevc = /h265|hevc|bytevc1|hvc1|hev1/.test(codecRaw);
+        const cand = {
+          url: urls[0],
+          fallbackUrls: urls.slice(1),
+          codec: isHevc ? 'HEVC' : 'H.264',
+          score: Number(e.bitrate || e.bit_rate) || 0,
+          size: Number(e.size || e.data_size) || 0,
+          width: Number(e.vwidth || e.width) || 0,
+          height: Number(e.vheight || e.height) || 0,
+          isDash: false
+        };
+        if (!isHevc) consider('progH264', cand);
+        consider('progAny', cand);
+      }
+    }
+
+    if (vm.dynamic_video && typeof vm.dynamic_video === 'object') {
+      const dvl = vm.dynamic_video.dynamic_video_list;
+      if (Array.isArray(dvl)) {
+        for (let i = 0; i < dvl.length; i++) {
+          const e = dvl[i];
+          if (!e || typeof e !== 'object') continue;
+          const urls = pickModelUrls(e);
+          if (!urls.length) continue;
+          const codecRaw = String(e.codec_type || e.codecType || '').toLowerCase();
+          const isHevc = /h265|hevc|bytevc1|hvc1|hev1/.test(codecRaw);
+          const cand = {
+            url: urls[0],
+            fallbackUrls: urls.slice(1),
+            codec: isHevc ? 'HEVC' : 'H.264',
+            score: Number(e.bitrate || e.bit_rate) || 0,
+            size: Number(e.size || e.data_size) || 0,
+            width: Number(e.vwidth || e.width) || 0,
+            height: Number(e.vheight || e.height) || 0,
+            isDash: true
+          };
+          if (!isHevc) consider('dashH264', cand);
+          consider('dashAny', cand);
         }
       }
-      if (typeof addr.src === 'string' && isHttpUrl(addr.src)) return normalizeNoWatermark(addr.src);
-      if (typeof addr.url === 'string' && isHttpUrl(addr.url)) return normalizeNoWatermark(addr.url);
+      const dal = vm.dynamic_video.dynamic_audio_list;
+      if (Array.isArray(dal)) {
+        let bestBr = -1;
+        for (let i = 0; i < dal.length; i++) {
+          const e = dal[i];
+          if (!e || typeof e !== 'object') continue;
+          const urls = pickModelUrls(e);
+          if (!urls.length) continue;
+          const br = Number(e.bitrate || e.bit_rate) || 0;
+          if (br >= bestBr) {
+            bestBr = br;
+            out.dashAudio = urls[0];
+            out.dashAudioFallbacks = urls.slice(1);
+          }
+        }
+      }
     }
-    return '';
+
+    return out;
   }
 
   function extractDouyinDashAudio(v) {
@@ -516,7 +656,7 @@
     return bestUrl;
   }
 
-  function extractFromAweme(aweme, outMedia, outHints) {
+  function extractFromAweme(aweme, outMedia, outHints, options) {
     if (!aweme || typeof aweme !== 'object') return false;
     const target = aweme.aweme_info || aweme.awemeInfo || aweme;
     if (!target || typeof target !== 'object') return false;
@@ -525,9 +665,15 @@
 
     const awemeId = rawId ? String(rawId) : pickId(target);
 
+    // Cache before detail-page isolation so SPA switches resolve immediately
+    if (IS_DOUYIN && awemeId && (target.video || Array.isArray(target.images))) {
+      cacheAwemeObject(awemeId, target);
+    }
+
+    const bypassDetailGuard = options && options.bypassDetailGuard;
     // Strict detail-page isolation on Douyin: ignore sidebar/related/mix videos & hints
     const detailId = getDouyinDetailId();
-    if (IS_DOUYIN && detailId && awemeId && awemeId !== detailId) {
+    if (!bypassDetailGuard && IS_DOUYIN && detailId && awemeId && awemeId !== detailId) {
       return false;
     }
 
@@ -608,31 +754,36 @@
       const width = Number(v.width) || 0;
       const height = Number(v.height) || 0;
       const duration = normalizeDuration(v.duration || target.duration);
-      const dashAudioUrl = extractDouyinDashAudio(v);
+      const vmParsed = parseDouyinVideoModel(v);
+      const dashAudioUrl = extractDouyinDashAudio(v) || vmParsed.dashAudio || '';
+      const dashAudioFallbacks = vmParsed.dashAudioFallbacks || [];
 
-      let progH264 = null;
-      let progAny = null;
-      let dashH264 = null;
-      let dashAny = null;
+      let progH264 = vmParsed.progH264;
+      let progAny = vmParsed.progAny;
+      let dashH264 = vmParsed.dashH264;
+      let dashAny = vmParsed.dashAny;
 
       const brList = Array.isArray(v.bit_rate) ? v.bit_rate : (Array.isArray(v.bitRateList) ? v.bitRateList : []);
       for (let i = 0; i < brList.length; i++) {
         const br = brList[i];
         if (!br || typeof br !== 'object') continue;
         const addrObj = br.play_addr || br.playAddr || br.playApi;
-        const u = extractDouyinPlayUrl(addrObj);
-        if (!u) continue;
+        const urls = extractDouyinUrlList(addrObj);
+        if (!urls.length) continue;
+        const u = urls[0];
         const isHevc = br.is_h265 === 1 || br.isH265 === 1 || br.is_bytevc1 === 1 || br.codec_type === 1;
         const isDashTrack =
           br.format === 'dash' ||
           br.is_dash === 1 ||
           br.is_dash === true ||
-          /video_only/i.test(u) ||
-          /mime_type=video/i.test(u) && /v=1&a=0|media_type=1/i.test(u);
+          (typeof br.video_extra === 'string' && /"is_dash"\s*:\s*(?:true|1)/i.test(br.video_extra)) ||
+          /video_only|media_type=1|v=1&a=0/i.test(u) ||
+          (Boolean(dashAudioUrl) && /dash/i.test(String(br.gear_name || br.gearName || '')));
         const score = Number(br.bit_rate || br.bitRate) || 0;
         const dataSize = Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || br.dataSize || 0);
         const cand = {
           url: u,
+          fallbackUrls: urls.slice(1),
           codec: isHevc ? 'HEVC' : 'H.264',
           score: score,
           size: dataSize,
@@ -651,10 +802,11 @@
 
       if (!progH264 && (v.play_addr_h264 || v.playAddr)) {
         const addrObj = v.play_addr_h264 || v.playAddr;
-        const u = extractDouyinPlayUrl(addrObj);
-        if (u && !/video_only/i.test(u)) {
+        const urls = extractDouyinUrlList(addrObj);
+        if (urls.length && !/video_only/i.test(urls[0])) {
           progH264 = {
-            url: u,
+            url: urls[0],
+            fallbackUrls: urls.slice(1),
             codec: 'H.264',
             score: 1,
             size: Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || 0),
@@ -667,11 +819,30 @@
 
       if (!progAny && (v.play_addr || v.playApi)) {
         const addrObj = v.play_addr || v.playApi;
-        const u = extractDouyinPlayUrl(addrObj);
-        if (u && !/video_only/i.test(u)) {
+        const urls = extractDouyinUrlList(addrObj);
+        if (urls.length && !/video_only/i.test(urls[0])) {
           progAny = {
-            url: u,
+            url: urls[0],
+            fallbackUrls: urls.slice(1),
             codec: progH264 ? 'H.264' : '未知',
+            score: 1,
+            size: Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || 0),
+            width: Number((addrObj && addrObj.width) || width) || width,
+            height: Number((addrObj && addrObj.height) || height) || height,
+            isDash: false
+          };
+        }
+      }
+
+      // Last-resort progressive fallback via download_addr (watermarked path stripped)
+      if (!progH264 && !progAny && (v.download_addr || v.downloadAddr)) {
+        const addrObj = v.download_addr || v.downloadAddr;
+        const urls = extractDouyinUrlList(addrObj);
+        if (urls.length) {
+          progAny = {
+            url: urls[0],
+            fallbackUrls: urls.slice(1),
+            codec: 'H.264',
             score: 1,
             size: Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || 0),
             width: Number((addrObj && addrObj.width) || width) || width,
@@ -687,6 +858,7 @@
         const alt = progAny && progAny.url !== chosenProg.url ? progAny : null;
         outMedia.push({
           url: chosenProg.url,
+          fallbackUrls: chosenProg.fallbackUrls || [],
           altUrl: alt ? alt.url : '',
           altCodec: alt ? alt.codec : '',
           mediaType: M3U8_EXT_RE.test(chosenProg.url) ? 'm3u8' : 'video',
@@ -710,7 +882,9 @@
       } else if (chosenDash && dashAudioUrl) {
         outMedia.push({
           url: chosenDash.url,
+          videoFallbackUrls: chosenDash.fallbackUrls || [],
           audioUrl: dashAudioUrl,
+          audioFallbackUrls: dashAudioFallbacks,
           mediaType: 'dash',
           codec: chosenDash.codec,
           quality: formatQualityLabel(chosenDash.width, chosenDash.height),
@@ -1954,7 +2128,324 @@
     if (outMedia.length) emitMediaBatch(outMedia);
   }
 
+  // =========================================================================
+  // 5. LAYER 1: DOM-BOUND REACT FIBER / VUE 3 / CARD LINK INSPECTOR
+  // =========================================================================
+  const FIBER_AWEME_KEYS = [
+    'awemeInfo',
+    'aweme_info',
+    'aweme',
+    'awemeDetail',
+    'aweme_detail',
+    'item',
+    'itemData',
+    'videoInfo',
+    'feedItem',
+    'cardData',
+    'curAweme',
+    'data',
+    'info'
+  ];
+
+  function isSingleAwemeLike(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    const rawId = obj.aweme_id || obj.awemeId;
+    if (!rawId) return false;
+    if (typeof rawId !== 'string' && typeof rawId !== 'number') return false;
+    const idStr = String(rawId);
+    if (!/^\d{10,}$/.test(idStr)) return false;
+    return !!(obj.video || obj.desc || obj.title || Array.isArray(obj.images) || obj.author || obj.authorInfo);
+  }
+
+  function findSingleAwemeInProps(props) {
+    if (!props || typeof props !== 'object') return null;
+    if (isSingleAwemeLike(props)) return props;
+    for (let i = 0; i < FIBER_AWEME_KEYS.length; i++) {
+      const k = FIBER_AWEME_KEYS[i];
+      let val;
+      try { val = props[k]; } catch (_) { continue; }
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      if (isSingleAwemeLike(val)) return val;
+      for (let j = 0; j < FIBER_AWEME_KEYS.length; j++) {
+        const nk = FIBER_AWEME_KEYS[j];
+        let nval;
+        try { nval = val[nk]; } catch (_) { continue; }
+        if (isSingleAwemeLike(nval)) return nval;
+      }
+    }
+    return null;
+  }
+
+  function findAwemeViaReactFiber(videoEl) {
+    if (!videoEl) return null;
+    let el = videoEl;
+    let depth = 0;
+    while (el && el !== document.body && depth < 16) {
+      let keys = [];
+      try { keys = Object.keys(el); } catch (_) {}
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.startsWith('__reactProps$')) {
+          try {
+            const hit = findSingleAwemeInProps(el[k]);
+            if (hit) return hit;
+          } catch (_) {}
+        } else if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+          let fiber;
+          try { fiber = el[k]; } catch (_) { continue; }
+          const visited = new Set();
+          let steps = 0;
+          while (fiber && steps < 45 && !visited.has(fiber)) {
+            visited.add(fiber);
+            try {
+              const hit = findSingleAwemeInProps(fiber.memoizedProps) || findSingleAwemeInProps(fiber.pendingProps);
+              if (hit) return hit;
+            } catch (_) {}
+            try { fiber = fiber.return; } catch (_) { break; }
+            steps++;
+          }
+        }
+      }
+      el = el.parentElement;
+      depth++;
+    }
+    return null;
+  }
+
+  function findCardLinkId(videoEl, hostType) {
+    let el = videoEl;
+    let depth = 0;
+    while (el && el !== document.body && depth < 10) {
+      try {
+        if (el.querySelectorAll('video').length >= 2) break;
+        if (hostType === 'douyin') {
+          const attrId = el.getAttribute && (el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid'));
+          if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
+          const links = el.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
+          const ids = new Set();
+          for (let i = 0; i < links.length; i++) {
+            const m = (links[i].getAttribute('href') || '').match(/\/(?:video|note)\/(\d{10,})/);
+            if (m) ids.add(m[1]);
+          }
+          if (ids.size >= 3) break;
+          if (ids.size === 1) return Array.from(ids)[0];
+        } else if (hostType === 'xhs') {
+          const links = el.querySelectorAll('a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]');
+          const ids = new Set();
+          for (let i = 0; i < links.length; i++) {
+            const m = (links[i].getAttribute('href') || '').match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+            if (m) ids.add(m[1]);
+          }
+          if (ids.size >= 3) break;
+          if (ids.size === 1) return Array.from(ids)[0];
+        } else if (hostType === 'bili') {
+          const links = el.querySelectorAll('a[href*="/video/BV"]');
+          const ids = new Set();
+          for (let i = 0; i < links.length; i++) {
+            const m = (links[i].getAttribute('href') || '').match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+            if (m) ids.add(m[1]);
+          }
+          if (ids.size >= 3) break;
+          if (ids.size === 1) return Array.from(ids)[0];
+        }
+      } catch (_) {}
+      el = el.parentElement;
+      depth++;
+    }
+    return '';
+  }
+
+  function findXhsNoteViaVue(videoEl) {
+    if (!videoEl) return null;
+    const keys = ['note', 'noteDetail', 'noteInfo', 'noteCard', 'note_card', 'item', 'data'];
+    const isNoteObj = function (o) {
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
+      const nid = unwrapVue(o.noteId || o.note_id || o.id);
+      if (!nid || (typeof nid !== 'string' && typeof nid !== 'number')) return false;
+      return !!(o.video || o.imageList || o.image_list || o.title || o.desc);
+    };
+    let el = videoEl;
+    let depth = 0;
+    while (el && el !== document.body && depth < 15) {
+      let comp = null;
+      try { comp = el.__vueParentComponent; } catch (_) {}
+      let steps = 0;
+      const visited = new Set();
+      while (comp && steps < 25 && !visited.has(comp)) {
+        visited.add(comp);
+        const sources = [comp.props, comp.setupState, comp.ctx];
+        for (let s = 0; s < sources.length; s++) {
+          const bag = sources[s];
+          if (!bag || typeof bag !== 'object') continue;
+          for (let i = 0; i < keys.length; i++) {
+            let v;
+            try { v = unwrapVue(bag[keys[i]]); } catch (_) { continue; }
+            if (isNoteObj(v)) return v;
+            if (v && typeof v === 'object') {
+              try {
+                const inner = unwrapVue(v.note || v.note_card || v.noteCard);
+                if (isNoteObj(inner)) return inner;
+              } catch (_) {}
+            }
+          }
+        }
+        try { comp = comp.parent; } catch (_) { break; }
+        steps++;
+      }
+      el = el.parentElement;
+      depth++;
+    }
+    return null;
+  }
+
+  function stampAndEmitResolved(videoEl, info) {
+    if (!info || (!info.awemeId && !info.title)) return;
+    try {
+      if (info.awemeId) videoEl.dataset.vaAwemeId = String(info.awemeId);
+      if (info.title) videoEl.dataset.vaTitle = String(info.title).slice(0, 120);
+      if (info.author) videoEl.dataset.vaAuthor = String(info.author).slice(0, 60);
+    } catch (_) {}
+    postToBridge('ACTIVE_VIDEO_RESOLVED', {
+      vaVid: (videoEl.dataset && videoEl.dataset.vaVid) || '',
+      awemeId: info.awemeId ? String(info.awemeId) : '',
+      title: info.title ? String(info.title).slice(0, 120) : '',
+      author: info.author ? String(info.author).slice(0, 60) : '',
+      cover: info.cover || '',
+      duration: Number(info.duration) || 0,
+      ts: Date.now()
+    });
+  }
+
+  function inspectVideoElement(videoEl) {
+    if (!videoEl || videoEl.tagName !== 'VIDEO') return false;
+
+    if (IS_DOUYIN) {
+      let awemeObj = findAwemeViaReactFiber(videoEl);
+      let resolvedId = awemeObj ? String(awemeObj.aweme_id || awemeObj.awemeId || '') : '';
+      if (!awemeObj) {
+        const cardId = findCardLinkId(videoEl, 'douyin') || getDouyinDetailId();
+        if (cardId) {
+          resolvedId = cardId;
+          if (awemeCache.has(cardId)) awemeObj = awemeCache.get(cardId);
+        }
+      }
+      if (awemeObj) {
+        const outMedia = [];
+        const outHints = [];
+        const target = awemeObj.aweme_info || awemeObj.awemeInfo || awemeObj;
+        const detailId = getDouyinDetailId();
+        const shouldEmitMedia = !detailId || !resolvedId || resolvedId === detailId;
+        extractFromAweme(target, outMedia, outHints, { bypassDetailGuard: !shouldEmitMedia ? false : true });
+        if (outHints.length && shouldEmitMedia) emitMetaHints(outHints);
+        if (outMedia.length && shouldEmitMedia) emitMediaBatch(outMedia, true);
+        stampAndEmitResolved(videoEl, {
+          awemeId: resolvedId || pickId(target),
+          title: pickString(target, TITLE_KEYS),
+          author: pickAuthor(target) || (target.authorInfo && pickString(target.authorInfo, AUTHOR_KEYS)) || '',
+          cover: pickCover(target),
+          duration: normalizeDuration((target.video && target.video.duration) || target.duration)
+        });
+        return true;
+      }
+      if (resolvedId) {
+        stampAndEmitResolved(videoEl, {
+          awemeId: resolvedId,
+          title: '',
+          author: '',
+          cover: videoEl.poster || '',
+          duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
+        });
+        return true;
+      }
+      return false;
+    }
+
+    if (IS_XHS) {
+      const noteObj = findXhsNoteViaVue(videoEl);
+      if (noteObj) {
+        const outMedia = [];
+        const outHints = [];
+        extractXhsNote(noteObj, true, outMedia, outHints, '');
+        if (outHints.length) emitMetaHints(outHints);
+        if (outMedia.length) emitMediaBatch(outMedia, true);
+        const nid = String(unwrapVue(noteObj.noteId || noteObj.note_id || noteObj.id) || '');
+        const rawT = String(unwrapVue(noteObj.title) || '').trim();
+        const rawD = String(unwrapVue(noteObj.desc) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const userObj = unwrapVue(noteObj.user);
+        stampAndEmitResolved(videoEl, {
+          awemeId: nid,
+          title: rawT || rawD,
+          author: (userObj && String(unwrapVue(userObj.nickname || userObj.nickName || userObj.nick_name) || '')) || '',
+          cover: videoEl.poster || '',
+          duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
+        });
+        return true;
+      }
+      const urlMatch = location.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+      const cardId = findCardLinkId(videoEl, 'xhs') || (urlMatch ? urlMatch[1] : '');
+      if (cardId) {
+        stampAndEmitResolved(videoEl, {
+          awemeId: cardId,
+          title: '',
+          author: '',
+          cover: videoEl.poster || '',
+          duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
+        });
+        return true;
+      }
+      return false;
+    }
+
+    if (IS_BILI) {
+      const id = getBiliUrlIdentity();
+      if (id.urlBvid || id.urlEpId) {
+        const awId = id.urlEpId ? ('ep' + id.urlEpId) : (id.urlBvid + '_p' + (id.urlPart || 1));
+        stampAndEmitResolved(videoEl, {
+          awemeId: awId,
+          title: getBiliCombinedTitle(),
+          author: biliPageMeta.author || '',
+          cover: biliPageMeta.cover || videoEl.poster || '',
+          duration: biliPageMeta.duration || (Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0)
+        });
+        return true;
+      }
+      const cardBv = findCardLinkId(videoEl, 'bili');
+      if (cardBv) {
+        stampAndEmitResolved(videoEl, {
+          awemeId: cardBv,
+          title: '',
+          author: '',
+          cover: videoEl.poster || '',
+          duration: Number.isFinite(videoEl.duration) ? Math.round(videoEl.duration * 10) / 10 : 0
+        });
+        return true;
+      }
+      return false;
+    }
+
+    return false;
+  }
+
+  function resetEmitCachesIfRouteChanged() {
+    const sig = (location.pathname || '') + '|' + (location.search || '');
+    if (sig === lastRouteSignature) return;
+    lastRouteSignature = sig;
+    emittedUrls.clear();
+    emittedMetaKeys.clear();
+    if (IS_DOUYIN) {
+      const detailId = getDouyinDetailId();
+      if (detailId && awemeCache.has(detailId)) {
+        const outMedia = [];
+        const outHints = [];
+        extractFromAweme(awemeCache.get(detailId), outMedia, outHints);
+        if (outHints.length) emitMetaHints(outHints);
+        if (outMedia.length) emitMediaBatch(outMedia, true);
+      }
+    }
+  }
+
   function runAllStateScans() {
+    resetEmitCachesIfRouteChanged();
     parseRenderData();
     scanDouyinSsrState();
     scanXhsInitialState();
@@ -1967,8 +2458,28 @@
       flushQueue();
     } else if (event.data[RESCAN_FLAG] === true) {
       runAllStateScans();
+    } else if (event.data[INSPECT_VIDEO_FLAG] === true) {
+      const vaVid = event.data.vaVid;
+      if (vaVid && typeof vaVid === 'string' && /^[a-zA-Z0-9_-]+$/.test(vaVid)) {
+        const target = document.querySelector('video[data-va-vid="' + vaVid + '"]');
+        if (target) {
+          inspectVideoElement(target);
+          return;
+        }
+      }
+      const videos = document.querySelectorAll('video');
+      for (let i = 0; i < videos.length; i++) {
+        const r = videos[i].getBoundingClientRect();
+        if (r.width >= 100 && r.height >= 80) inspectVideoElement(videos[i]);
+      }
     }
   });
+
+  document.addEventListener('play', function (e) {
+    if (e.target && e.target.tagName === 'VIDEO') {
+      inspectVideoElement(e.target);
+    }
+  }, true);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', function () {
@@ -1986,6 +2497,7 @@
     if (spaTimer) clearTimeout(spaTimer);
     spaTimer = setTimeout(function () {
       spaTimer = null;
+      resetEmitCachesIfRouteChanged();
       runAllStateScans();
     }, 550);
   }

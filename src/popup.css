@@ -193,6 +193,11 @@ html, body {
   transition: border-color 0.15s ease;
 }
 .card:hover { border-color: rgba(34, 211, 238, 0.34); }
+.card.is-active {
+  border-color: rgba(34, 211, 238, 0.72);
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.12), var(--surface));
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.22);
+}
 .card-top { display: flex; align-items: flex-start; gap: 8px; }
 .card-check { margin-top: 3px; flex-shrink: 0; }
 
@@ -228,6 +233,7 @@ html, body {
 
 .badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .badge { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+.badge.current { background: rgba(6, 182, 212, 0.28); color: #cffafe; }
 .badge.api { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
 .badge.dash { background: rgba(251, 113, 133, 0.22); color: #fda4af; }
 .badge.xhs { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
