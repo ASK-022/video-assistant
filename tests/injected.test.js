@@ -8,7 +8,9 @@ const ID2 = '7000000000000000002';
 const aweme = (id) => ({ aweme_id: id, desc: 'video ' + id, video: { duration: 15000, play_addr_h264: { url_list: [`https://v.douyinvod.com/${id}/v.mp4`] } } });
 
 test('公共规则不会留在网页的全局变量里', () => {
-  assert.equal(loadInjected('https://www.douyin.com/').ctx.DyCompassShared, undefined);
+  const { ctx } = loadInjected('https://www.douyin.com/');
+  assert.equal(ctx.VideoAssistantShared, undefined);
+  assert.equal(ctx.DyCompassShared, undefined);
 });
 
 test('抖音实况图时长按毫秒换算', async () => {
@@ -62,7 +64,13 @@ test('网页复用同一个播放器时会更新作品 ID', async () => {
   assert.equal(video.dataset.vaAwemeId, ID1);
 });
 
-test('每个网页脚本入口都先加载 shared.js', () => {
+test('MAIN 世界按平台按需注入 core.js，ISOLATED 先加载 shared.js', () => {
   const manifest = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
-  for (const entry of manifest.content_scripts) assert.equal(entry.js[0], 'src/shared.js');
+  for (const entry of manifest.content_scripts) {
+    if (entry.world === 'MAIN') {
+      assert.equal(entry.js[0], 'src/injected/core.js');
+    } else {
+      assert.equal(entry.js[0], 'src/shared.js');
+    }
+  }
 });

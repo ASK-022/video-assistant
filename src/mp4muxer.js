@@ -1,8 +1,11 @@
 (function (root) {
   'use strict';
 
-  // Pure-JS lossless ISO-BMFF remuxer for Bilibili DASH fMP4 (video.m4s + audio.m4s)
-  // Outputs a standard non-fragmented interleaved MP4 compatible with Jianying/PR/WMP/VLC.
+  // Pure-JS lossless ISO-BMFF remuxer for DASH fMP4 (video + audio)
+  // Supports both synchronous in-memory remuxing and OPFS disk-backed streaming remuxing.
+
+  const STREAM_SLICE_BYTES = 4 * 1024 * 1024;
+  const UINT32_MAX = 0xffffffff;
 
   function readAscii4(u8, offset) {
     return (
@@ -60,14 +63,14 @@
     return box(type, [body]);
   }
 
-  function stripLeadingGarbage(rawU8) {
+  function findFtypOffset(rawU8) {
     if (!rawU8 || rawU8.byteLength < 12) {
       throw new Error('媒体轨道数据过短，无法解析');
     }
     if (readAscii4(rawU8, 4) === 'ftyp') {
-      return rawU8;
+      return 0;
     }
-    const limit = Math.min(rawU8.byteLength - 8, 64);
+    const limit = Math.min(rawU8.byteLength - 8, 128);
     for (let i = 4; i <= limit; i++) {
       if (
         rawU8[i] === 0x66 && // 'f'
@@ -75,10 +78,15 @@
         rawU8[i + 2] === 0x79 && // 'y'
         rawU8[i + 3] === 0x70 // 'p'
       ) {
-        return rawU8.subarray(i - 4);
+        return i - 4;
       }
     }
-    return rawU8;
+    return 0;
+  }
+
+  function stripLeadingGarbage(rawU8) {
+    const off = findFtypOffset(rawU8);
+    return off > 0 ? rawU8.subarray(off) : rawU8;
   }
 
   function parseBoxes(u8, start, end) {
@@ -118,16 +126,8 @@
     return null;
   }
 
-  function parseFmp4Track(inputU8) {
-    const u8 = stripLeadingGarbage(inputU8);
+  function parseMoovTrackInfo(u8, moovBox) {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-    const topBoxes = parseBoxes(u8, 0, u8.byteLength);
-
-    const moovBox = findChild(topBoxes, 'moov');
-    if (!moovBox) {
-      throw new Error('未在 m4s 流中找到 moov 头信息');
-    }
-
     const moovChildren = parseBoxes(u8, moovBox.dataStart, moovBox.end);
     const trakBox = findChild(moovChildren, 'trak');
     if (!trakBox) {
@@ -164,12 +164,11 @@
       hasNegativeCto: false
     };
 
-    // Parse mvex/trex defaults
     const mvexBox = findChild(moovChildren, 'mvex');
     if (mvexBox) {
       const trexBox = findChild(parseBoxes(u8, mvexBox.dataStart, mvexBox.end), 'trex');
       if (trexBox && trexBox.end - trexBox.dataStart >= 24) {
-        const p = trexBox.dataStart + 4; // skip version+flags
+        const p = trexBox.dataStart + 4;
         trackInfo.trex.trackId = dv.getUint32(p, false);
         trackInfo.trex.defaultSampleDescriptionIndex = dv.getUint32(p + 4, false);
         trackInfo.trex.defaultSampleDuration = dv.getUint32(p + 8, false);
@@ -180,7 +179,6 @@
 
     const trakChildren = parseBoxes(u8, trakBox.dataStart, trakBox.end);
 
-    // tkhd
     const tkhdBox = findChild(trakChildren, 'tkhd');
     if (tkhdBox) {
       const ver = u8[tkhdBox.dataStart];
@@ -198,7 +196,6 @@
       }
     }
 
-    // edts / elst (preserve first non-empty mediaTime offset for B-frame A/V sync)
     const edtsBox = findChild(trakChildren, 'edts');
     if (edtsBox) {
       const elstBox = findChild(parseBoxes(u8, edtsBox.dataStart, edtsBox.end), 'elst');
@@ -229,7 +226,6 @@
       }
     }
 
-    // mdia
     const mdiaBox = findChild(trakChildren, 'mdia');
     if (!mdiaBox) throw new Error('未找到 mdia 节点');
     const mdiaChildren = parseBoxes(u8, mdiaBox.dataStart, mdiaBox.end);
@@ -237,7 +233,7 @@
     const mdhdBox = findChild(mdiaChildren, 'mdhd');
     if (mdhdBox) {
       const ver = u8[mdhdBox.dataStart];
-      if (ver === 1 && mdhdBox.end - mdhdBox.dataStart >= 32) {
+      if (ver === 1 && mdhdBox.end - mdhdBox.dataStart >= 34) {
         trackInfo.timescale = dv.getUint32(mdhdBox.dataStart + 20, false) || 1000;
         trackInfo.language = dv.getUint16(mdhdBox.dataStart + 32, false) || 0x55c4;
       } else if (ver === 0 && mdhdBox.end - mdhdBox.dataStart >= 24) {
@@ -247,10 +243,11 @@
     }
 
     const hdlrBox = findChild(mdiaChildren, 'hdlr');
-    if (hdlrBox && hdlrBox.end - hdlrBox.dataStart >= 12) {
-      trackInfo.hdlrRaw = u8.slice(hdlrBox.start, hdlrBox.end);
-      trackInfo.handlerType = readAscii4(u8, hdlrBox.dataStart + 8);
+    if (!hdlrBox || hdlrBox.end - hdlrBox.dataStart < 12) {
+      throw new Error('未找到 hdlr 轨道类型描述');
     }
+    trackInfo.hdlrRaw = u8.slice(hdlrBox.start, hdlrBox.end);
+    trackInfo.handlerType = readAscii4(u8, hdlrBox.dataStart + 8);
 
     const minfBox = findChild(mdiaChildren, 'minf');
     if (!minfBox) throw new Error('未找到 minf 节点');
@@ -270,133 +267,230 @@
     if (!stsdBox) throw new Error('未找到 stsd 编解码描述');
     trackInfo.stsdRaw = u8.slice(stsdBox.start, stsdBox.end);
 
-    // Walk top-level moof + mdat pairs
+    return trackInfo;
+  }
+
+  function appendMoofSamples(moofU8, moofLocalBox, moofFileStart, fallbackMdatDataStart, totalFileSize, trackInfo, onSample) {
+    const dv = new DataView(moofU8.buffer, moofU8.byteOffset, moofU8.byteLength);
+    const moofChildren = parseBoxes(moofU8, moofLocalBox.dataStart, moofLocalBox.end);
+    const trafBox = findChild(moofChildren, 'traf');
+    if (!trafBox) return;
+
+    const trafChildren = parseBoxes(moofU8, trafBox.dataStart, trafBox.end);
+    const tfhdBox = findChild(trafChildren, 'tfhd');
+    if (!tfhdBox) return;
+
+    const tfhdFlags = dv.getUint32(tfhdBox.dataStart, false) & 0xffffff;
+    let tp = tfhdBox.dataStart + 4;
+    tp += 4; // track_id
+
+    let baseDataOffset = moofFileStart;
+    if (tfhdFlags & 0x000001) {
+      baseDataOffset = readU64(dv, tp);
+      tp += 8;
+    } else if (tfhdFlags & 0x020000) {
+      baseDataOffset = moofFileStart;
+    }
+    if (tfhdFlags & 0x000002) tp += 4; // sample_description_index
+
+    let defaultDuration = trackInfo.trex.defaultSampleDuration;
+    if (tfhdFlags & 0x000008) {
+      defaultDuration = dv.getUint32(tp, false);
+      tp += 4;
+    }
+    let defaultSize = trackInfo.trex.defaultSampleSize;
+    if (tfhdFlags & 0x000010) {
+      defaultSize = dv.getUint32(tp, false);
+      tp += 4;
+    }
+    let defaultFlags = trackInfo.trex.defaultSampleFlags;
+    if (tfhdFlags & 0x000020) {
+      defaultFlags = dv.getUint32(tp, false);
+      tp += 4;
+    }
+
+    let trunCursor = fallbackMdatDataStart >= 0 ? fallbackMdatDataStart : baseDataOffset;
+
+    for (let c = 0; c < trafChildren.length; c++) {
+      const trunBox = trafChildren[c];
+      if (trunBox.type !== 'trun') continue;
+
+      const trunVer = moofU8[trunBox.dataStart];
+      const trunFlags = dv.getUint32(trunBox.dataStart, false) & 0xffffff;
+      const sampleCount = dv.getUint32(trunBox.dataStart + 4, false);
+      let p = trunBox.dataStart + 8;
+
+      let sampleDataOffset = trunCursor;
+      if (trunFlags & 0x000001) {
+        const relOffset = dv.getInt32(p, false);
+        sampleDataOffset = baseDataOffset + relOffset;
+        p += 4;
+      }
+      let firstSampleFlags = null;
+      if (trunFlags & 0x000004) {
+        firstSampleFlags = dv.getUint32(p, false);
+        p += 4;
+      }
+
+      const hasDur = (trunFlags & 0x000100) !== 0;
+      const hasSz = (trunFlags & 0x000200) !== 0;
+      const hasFlg = (trunFlags & 0x000400) !== 0;
+      const hasCto = (trunFlags & 0x000800) !== 0;
+
+      for (let s = 0; s < sampleCount; s++) {
+        let dur = defaultDuration;
+        let sz = defaultSize;
+        let flg = (s === 0 && firstSampleFlags !== null) ? firstSampleFlags : defaultFlags;
+        let cto = 0;
+
+        if (hasDur) {
+          dur = dv.getUint32(p, false);
+          p += 4;
+        }
+        if (hasSz) {
+          sz = dv.getUint32(p, false);
+          p += 4;
+        }
+        if (hasFlg) {
+          flg = dv.getUint32(p, false);
+          p += 4;
+        }
+        if (hasCto) {
+          cto = trunVer === 1 ? dv.getInt32(p, false) : dv.getUint32(p, false);
+          p += 4;
+        }
+
+        if (sz <= 0 || sampleDataOffset < 0 || sampleDataOffset + sz > totalFileSize) {
+          throw new Error('m4s 分片边界校验失败，可能下载不完整');
+        }
+
+        const isSync = (flg & 0x00010000) === 0;
+        if (cto !== 0) trackInfo.hasCto = true;
+        if (cto < 0) trackInfo.hasNegativeCto = true;
+
+        onSample(sampleDataOffset, sz, dur, cto, isSync);
+        trackInfo.totalDuration += dur;
+        sampleDataOffset += sz;
+      }
+      trunCursor = sampleDataOffset;
+    }
+  }
+
+  function parseFmp4Track(inputU8) {
+    const u8 = stripLeadingGarbage(inputU8);
+    const topBoxes = parseBoxes(u8, 0, u8.byteLength);
+
+    const moovBox = findChild(topBoxes, 'moov');
+    if (!moovBox) {
+      throw new Error('未在 m4s 流中找到 moov 头信息');
+    }
+    const trackInfo = parseMoovTrackInfo(u8, moovBox);
+
     for (let i = 0; i < topBoxes.length; i++) {
       const b = topBoxes[i];
       if (b.type !== 'moof') continue;
-
-      const moofChildren = parseBoxes(u8, b.dataStart, b.end);
-      const trafBox = findChild(moofChildren, 'traf');
-      if (!trafBox) continue;
-
-      const trafChildren = parseBoxes(u8, trafBox.dataStart, trafBox.end);
-      const tfhdBox = findChild(trafChildren, 'tfhd');
-      if (!tfhdBox) continue;
-
-      const tfhdVerFlags = dv.getUint32(tfhdBox.dataStart, false);
-      const tfhdFlags = tfhdVerFlags & 0xffffff;
-      let tp = tfhdBox.dataStart + 4;
-      tp += 4; // track_id
-
-      let baseDataOffset = b.start;
-      if (tfhdFlags & 0x000001) {
-        baseDataOffset = readU64(dv, tp);
-        tp += 8;
-      } else if (tfhdFlags & 0x020000) {
-        baseDataOffset = b.start;
-      }
-      if (tfhdFlags & 0x000002) tp += 4; // sample_description_index
-
-      let defaultDuration = trackInfo.trex.defaultSampleDuration;
-      if (tfhdFlags & 0x000008) {
-        defaultDuration = dv.getUint32(tp, false);
-        tp += 4;
-      }
-      let defaultSize = trackInfo.trex.defaultSampleSize;
-      if (tfhdFlags & 0x000010) {
-        defaultSize = dv.getUint32(tp, false);
-        tp += 4;
-      }
-      let defaultFlags = trackInfo.trex.defaultSampleFlags;
-      if (tfhdFlags & 0x000020) {
-        defaultFlags = dv.getUint32(tp, false);
-        tp += 4;
-      }
-
-      // If no explicit base_data_offset & no default-base-is-moof, fall back to adjacent mdat
       let fallbackMdatDataStart = -1;
       if (i + 1 < topBoxes.length && topBoxes[i + 1].type === 'mdat') {
         fallbackMdatDataStart = topBoxes[i + 1].dataStart;
       }
-
-      let trunCursor = fallbackMdatDataStart >= 0 ? fallbackMdatDataStart : baseDataOffset;
-
-      for (let c = 0; c < trafChildren.length; c++) {
-        const trunBox = trafChildren[c];
-        if (trunBox.type !== 'trun') continue;
-
-        const trunVer = u8[trunBox.dataStart];
-        const trunFlags = dv.getUint32(trunBox.dataStart, false) & 0xffffff;
-        const sampleCount = dv.getUint32(trunBox.dataStart + 4, false);
-        let p = trunBox.dataStart + 8;
-
-        let sampleDataOffset = trunCursor;
-        if (trunFlags & 0x000001) {
-          const relOffset = dv.getInt32(p, false);
-          sampleDataOffset = baseDataOffset + relOffset;
-          p += 4;
-        }
-        let firstSampleFlags = null;
-        if (trunFlags & 0x000004) {
-          firstSampleFlags = dv.getUint32(p, false);
-          p += 4;
-        }
-
-        const hasDur = (trunFlags & 0x000100) !== 0;
-        const hasSz = (trunFlags & 0x000200) !== 0;
-        const hasFlg = (trunFlags & 0x000400) !== 0;
-        const hasCto = (trunFlags & 0x000800) !== 0;
-
-        for (let s = 0; s < sampleCount; s++) {
-          let dur = defaultDuration;
-          let sz = defaultSize;
-          let flg = (s === 0 && firstSampleFlags !== null) ? firstSampleFlags : defaultFlags;
-          let cto = 0;
-
-          if (hasDur) {
-            dur = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (hasSz) {
-            sz = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (hasFlg) {
-            flg = dv.getUint32(p, false);
-            p += 4;
-          }
-          if (hasCto) {
-            cto = trunVer === 1 ? dv.getInt32(p, false) : dv.getUint32(p, false);
-            p += 4;
-          }
-
-          if (sz <= 0 || sampleDataOffset < 0 || sampleDataOffset + sz > u8.byteLength) {
-            throw new Error('m4s 分片边界校验失败，可能下载不完整');
-          }
-
-          // sample_is_non_sync_sample is bit 16 (0x00010000) of sample_flags
-          const isSync = (flg & 0x00010000) === 0;
-          if (cto !== 0) trackInfo.hasCto = true;
-          if (cto < 0) trackInfo.hasNegativeCto = true;
-
-          trackInfo.samples.push({
-            bytes: u8.subarray(sampleDataOffset, sampleDataOffset + sz),
-            duration: dur,
-            size: sz,
-            cto: cto,
-            isSync: isSync
-          });
-          trackInfo.totalDuration += dur;
-          sampleDataOffset += sz;
-        }
-        trunCursor = sampleDataOffset;
-      }
+      appendMoofSamples(u8, b, b.start, fallbackMdatDataStart, u8.byteLength, trackInfo, function (off, sz, dur, cto, isSync) {
+        trackInfo.samples.push({
+          bytes: u8.subarray(off, off + sz),
+          duration: dur,
+          size: sz,
+          cto: cto,
+          isSync: isSync
+        });
+      });
     }
 
     if (!trackInfo.samples.length) {
       throw new Error('m4s 轨道中未解析到任何音视频样本');
     }
     return trackInfo;
+  }
+
+  async function parseFmp4TrackFromBlob(rawBlob) {
+    if (!rawBlob || rawBlob.size < 12) {
+      throw new Error('媒体轨道数据过短，无法解析');
+    }
+    const headLen = Math.min(rawBlob.size, 136);
+    const headU8 = new Uint8Array(await rawBlob.slice(0, headLen).arrayBuffer());
+    const ftypOffset = findFtypOffset(headU8);
+    const blob = ftypOffset > 0 ? rawBlob.slice(ftypOffset) : rawBlob;
+    const fileSize = blob.size;
+
+    const topBoxes = [];
+    let pos = 0;
+    while (pos + 8 <= fileSize) {
+      const hdrLen = Math.min(16, fileSize - pos);
+      const hdr = new Uint8Array(await blob.slice(pos, pos + hdrLen).arrayBuffer());
+      const dv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+      let size = dv.getUint32(0, false);
+      const type = readAscii4(hdr, 4);
+      let headerSize = 8;
+      if (size === 1) {
+        if (hdr.byteLength < 16) break;
+        size = readU64(dv, 8);
+        headerSize = 16;
+      } else if (size === 0) {
+        size = fileSize - pos;
+      }
+      if (size < headerSize || pos + size > fileSize) break;
+      topBoxes.push({
+        type: type,
+        start: pos,
+        dataStart: pos + headerSize,
+        end: pos + size,
+        size: size
+      });
+      pos += size;
+    }
+
+    const moovBox = findChild(topBoxes, 'moov');
+    if (!moovBox) {
+      throw new Error('未在 m4s 流中找到 moov 头信息');
+    }
+    const moovU8 = new Uint8Array(await blob.slice(moovBox.start, moovBox.end).arrayBuffer());
+    const moovLocal = {
+      type: 'moov',
+      start: 0,
+      dataStart: moovBox.dataStart - moovBox.start,
+      end: moovU8.byteLength,
+      size: moovU8.byteLength
+    };
+    const trackInfo = parseMoovTrackInfo(moovU8, moovLocal);
+
+    for (let i = 0; i < topBoxes.length; i++) {
+      const b = topBoxes[i];
+      if (b.type !== 'moof') continue;
+      let fallbackMdatDataStart = -1;
+      if (i + 1 < topBoxes.length && topBoxes[i + 1].type === 'mdat') {
+        fallbackMdatDataStart = topBoxes[i + 1].dataStart;
+      }
+      const moofU8 = new Uint8Array(await blob.slice(b.start, b.end).arrayBuffer());
+      const moofLocal = {
+        type: 'moof',
+        start: 0,
+        dataStart: b.dataStart - b.start,
+        end: moofU8.byteLength,
+        size: moofU8.byteLength
+      };
+      appendMoofSamples(moofU8, moofLocal, b.start, fallbackMdatDataStart, fileSize, trackInfo, function (off, sz, dur, cto, isSync) {
+        trackInfo.samples.push({
+          offset: off,
+          duration: dur,
+          size: sz,
+          cto: cto,
+          isSync: isSync
+        });
+      });
+    }
+
+    if (!trackInfo.samples.length) {
+      throw new Error('m4s 轨道中未解析到任何音视频样本');
+    }
+    return { track: trackInfo, blob: blob };
   }
 
   function groupSamplesIntoChunks(track, targetSec) {
@@ -474,7 +568,7 @@
     for (let i = 0; i < samples.length; i++) {
       if (samples[i].isSync) syncNums.push(i + 1);
     }
-    if (syncNums.length === samples.length) return null; // All keyframes
+    if (syncNums.length === samples.length) return null;
     const payload = new Uint8Array(4 + syncNums.length * 4);
     const dv = new DataView(payload.buffer);
     dv.setUint32(0, syncNums.length, false);
@@ -506,7 +600,7 @@
   function buildStsz(samples) {
     const payload = new Uint8Array(8 + samples.length * 4);
     const dv = new DataView(payload.buffer);
-    dv.setUint32(0, 0, false); // variable sample sizes
+    dv.setUint32(0, 0, false);
     dv.setUint32(4, samples.length, false);
     for (let i = 0; i < samples.length; i++) {
       dv.setUint32(8 + i * 4, samples[i].size >>> 0, false);
@@ -559,18 +653,13 @@
   function buildMvhd(movieTimescale, movieDuration, nextTrackId) {
     const p = new Uint8Array(96);
     const dv = new DataView(p.buffer);
-    dv.setUint32(0, 0, false); // creation_time
-    dv.setUint32(4, 0, false); // modification_time
     dv.setUint32(8, movieTimescale >>> 0, false);
-    dv.setUint32(12, Math.min(movieDuration, 0xffffffff) >>> 0, false);
-    dv.setUint32(16, 0x00010000, false); // rate 1.0
-    dv.setUint16(20, 0x0100, false); // volume 1.0
-    // reserved 10 bytes (22..31)
-    // matrix (32..67)
+    dv.setUint32(12, Math.min(movieDuration, UINT32_MAX) >>> 0, false);
+    dv.setUint32(16, 0x00010000, false);
+    dv.setUint16(20, 0x0100, false);
     dv.setUint32(32, 0x00010000, false);
     dv.setUint32(48, 0x00010000, false);
     dv.setUint32(64, 0x40000000, false);
-    // pre_defined 24 bytes (68..91)
     dv.setUint32(92, nextTrackId >>> 0, false);
     return fullBox('mvhd', 0, 0, p);
   }
@@ -578,42 +667,33 @@
   function buildTkhd(track, trackId, movieDuration) {
     const p = new Uint8Array(80);
     const dv = new DataView(p.buffer);
-    dv.setUint32(0, 0, false); // creation_time
-    dv.setUint32(4, 0, false); // modification_time
     dv.setUint32(8, trackId >>> 0, false);
-    dv.setUint32(12, 0, false); // reserved
-    dv.setUint32(16, Math.min(movieDuration, 0xffffffff) >>> 0, false);
-    // reserved 8 bytes (20..27)
-    dv.setUint16(28, 0, false); // layer
-    dv.setUint16(30, track.handlerType === 'soun' ? 1 : 0, false); // alternate_group
-    dv.setUint16(32, track.handlerType === 'soun' ? 0x0100 : 0, false); // volume
-    dv.setUint16(34, 0, false); // reserved
-    p.set(track.matrix, 36); // 36..71
+    dv.setUint32(16, Math.min(movieDuration, UINT32_MAX) >>> 0, false);
+    dv.setUint16(30, track.handlerType === 'soun' ? 1 : 0, false);
+    dv.setUint16(32, track.handlerType === 'soun' ? 0x0100 : 0, false);
+    p.set(track.matrix, 36);
     dv.setUint32(72, track.handlerType === 'vide' ? track.width >>> 0 : 0, false);
     dv.setUint32(76, track.handlerType === 'vide' ? track.height >>> 0 : 0, false);
-    return fullBox('tkhd', 0, 3, p); // enabled + in_movie
+    return fullBox('tkhd', 0, 3, p);
   }
 
   function buildEdts(movieDuration, mediaTime) {
     const p = new Uint8Array(16);
     const dv = new DataView(p.buffer);
-    dv.setUint32(0, 1, false); // entry_count
-    dv.setUint32(4, Math.min(movieDuration, 0xffffffff) >>> 0, false); // segment_duration
-    dv.setInt32(8, mediaTime | 0, false); // media_time
-    dv.setInt16(12, 1, false); // media_rate_integer
-    dv.setInt16(14, 0, false); // media_rate_fraction
+    dv.setUint32(0, 1, false);
+    dv.setUint32(4, Math.min(movieDuration, UINT32_MAX) >>> 0, false);
+    dv.setInt32(8, mediaTime | 0, false);
+    dv.setInt16(12, 1, false);
+    dv.setInt16(14, 0, false);
     return box('edts', [fullBox('elst', 0, 0, p)]);
   }
 
   function buildMdhd(track) {
     const p = new Uint8Array(20);
     const dv = new DataView(p.buffer);
-    dv.setUint32(0, 0, false);
-    dv.setUint32(4, 0, false);
     dv.setUint32(8, track.timescale >>> 0, false);
-    dv.setUint32(12, Math.min(track.totalDuration, 0xffffffff) >>> 0, false);
+    dv.setUint32(12, Math.min(track.totalDuration, UINT32_MAX) >>> 0, false);
     dv.setUint16(16, track.language || 0x55c4, false);
-    dv.setUint16(18, 0, false);
     return fullBox('mdhd', 0, 0, p);
   }
 
@@ -650,25 +730,19 @@
     return box('trak', children);
   }
 
-  function muxFmp4Tracks(trackAU8, trackBU8) {
-    if (!trackAU8 || !trackAU8.byteLength) {
-      throw new Error('缺少视频轨数据');
-    }
-    if (!trackBU8 || !trackBU8.byteLength) {
-      throw new Error('缺少音频轨数据');
-    }
-
-    const t1 = parseFmp4Track(trackAU8);
-    const t2 = parseFmp4Track(trackBU8);
-
+  function pairTracksAndBuildLayout(t1, t2) {
     let videoTrack = null;
     let audioTrack = null;
+    let videoFirstArg = true;
+
     if (t1.handlerType === 'vide' && t2.handlerType === 'soun') {
       videoTrack = t1;
       audioTrack = t2;
+      videoFirstArg = true;
     } else if (t1.handlerType === 'soun' && t2.handlerType === 'vide') {
       videoTrack = t2;
       audioTrack = t1;
+      videoFirstArg = false;
     } else {
       throw new Error(
         '未检测到匹配的音视频双轨（检测到 ' + t1.handlerType + ' + ' + t2.handlerType + '），无法合成'
@@ -678,7 +752,6 @@
     const vChunks = groupSamplesIntoChunks(videoTrack, 1.0);
     const aChunks = groupSamplesIntoChunks(audioTrack, 1.0);
 
-    // Interleave chronologically (video first on ties)
     const timeline = [];
     for (let i = 0; i < vChunks.length; i++) {
       timeline.push({ kind: 'v', idx: i, startSec: vChunks[i].startSec, chunk: vChunks[i] });
@@ -691,19 +764,15 @@
       return x.kind === y.kind ? x.idx - y.idx : (x.kind === 'v' ? -1 : 1);
     });
 
-    // Collect sample subarrays in interleaved mdat order + compute relative offsets
     let totalMdatPayload = 0;
-    const mdatParts = [];
     const vRelOffsets = new Array(vChunks.length);
     const aRelOffsets = new Array(aChunks.length);
-
     for (let i = 0; i < timeline.length; i++) {
       const entry = timeline[i];
       if (entry.kind === 'v') vRelOffsets[entry.idx] = totalMdatPayload;
       else aRelOffsets[entry.idx] = totalMdatPayload;
       const samples = entry.chunk.samples;
       for (let s = 0; s < samples.length; s++) {
-        mdatParts.push(samples[s].bytes);
         totalMdatPayload += samples[s].size;
       }
     }
@@ -714,24 +783,28 @@
     const movieDuration = Math.max(videoDurMs, audioDurMs);
 
     const ftyp = buildFtyp();
-    const useCo64 = totalMdatPayload >= 0xf0000000;
-    const mdatHeaderSize = totalMdatPayload + 8 > 0xffffffff ? 16 : 8;
+    const mdatHeaderSize = totalMdatPayload + 8 > UINT32_MAX ? 16 : 8;
 
-    const buildMoovWithOffsets = function (vOffs, aOffs) {
+    const buildMoovWithOffsets = function (vOffs, aOffs, useCo64Flag) {
       const mvhd = buildMvhd(movieTimescale, movieDuration, 3);
-      const vTrak = buildTrak(videoTrack, 1, vChunks, vOffs, movieTimescale, useCo64);
-      const aTrak = buildTrak(audioTrack, 2, aChunks, aOffs, movieTimescale, useCo64);
+      const vTrak = buildTrak(videoTrack, 1, vChunks, vOffs, movieTimescale, useCo64Flag);
+      const aTrak = buildTrak(audioTrack, 2, aChunks, aOffs, movieTimescale, useCo64Flag);
       return box('moov', [mvhd, vTrak, aTrak]);
     };
 
-    // Pass 1: measure moov length
-    const dummyMoov = buildMoovWithOffsets(vRelOffsets, aRelOffsets);
+    // Pass 1: measure moov length and dynamically escalate to co64 if any chunk offset exceeds uint32
+    let useCo64 = totalMdatPayload >= 0xf0000000;
+    let dummyMoov = buildMoovWithOffsets(vRelOffsets, aRelOffsets, useCo64);
+    if (!useCo64 && ftyp.byteLength + dummyMoov.byteLength + mdatHeaderSize + totalMdatPayload > UINT32_MAX) {
+      useCo64 = true;
+      dummyMoov = buildMoovWithOffsets(vRelOffsets, aRelOffsets, true);
+    }
     const mdatDataStart = ftyp.byteLength + dummyMoov.byteLength + mdatHeaderSize;
 
     // Pass 2: fill exact absolute file offsets
     const vAbsOffsets = vRelOffsets.map(function (o) { return mdatDataStart + o; });
     const aAbsOffsets = aRelOffsets.map(function (o) { return mdatDataStart + o; });
-    const moov = buildMoovWithOffsets(vAbsOffsets, aAbsOffsets);
+    const moov = buildMoovWithOffsets(vAbsOffsets, aAbsOffsets, useCo64);
 
     const mdatHeader = new Uint8Array(mdatHeaderSize);
     const mdatDv = new DataView(mdatHeader.buffer);
@@ -744,14 +817,103 @@
       writeAscii4(mdatHeader, 4, 'mdat');
     }
 
-    const blobParts = [ftyp, moov, mdatHeader];
-    for (let i = 0; i < mdatParts.length; i++) {
-      blobParts.push(mdatParts[i]);
+    return {
+      videoFirstArg: videoFirstArg,
+      timeline: timeline,
+      totalMdatPayload: totalMdatPayload,
+      ftyp: ftyp,
+      moov: moov,
+      mdatHeader: mdatHeader
+    };
+  }
+
+  function muxFmp4Tracks(trackAU8, trackBU8) {
+    if (!trackAU8 || !trackAU8.byteLength) {
+      throw new Error('缺少视频轨数据');
+    }
+    if (!trackBU8 || !trackBU8.byteLength) {
+      throw new Error('缺少音频轨数据');
+    }
+
+    const t1 = parseFmp4Track(trackAU8);
+    const t2 = parseFmp4Track(trackBU8);
+    const layout = pairTracksAndBuildLayout(t1, t2);
+
+    const blobParts = [layout.ftyp, layout.moov, layout.mdatHeader];
+    for (let i = 0; i < layout.timeline.length; i++) {
+      const samples = layout.timeline[i].chunk.samples;
+      for (let s = 0; s < samples.length; s++) {
+        blobParts.push(samples[s].bytes);
+      }
     }
     return new Blob(blobParts, { type: 'video/mp4' });
   }
 
-  root.DyCompassMp4Muxer = {
-    muxFmp4Tracks: muxFmp4Tracks
+  async function writeBlobRangeInSlices(srcBlob, start, end, writable, onChunkWritten) {
+    let cur = start;
+    while (cur < end) {
+      const sliceEnd = Math.min(cur + STREAM_SLICE_BYTES, end);
+      const buf = new Uint8Array(await srcBlob.slice(cur, sliceEnd).arrayBuffer());
+      await writable.write(buf);
+      cur = sliceEnd;
+      if (onChunkWritten) onChunkWritten(buf.byteLength);
+    }
+  }
+
+  async function muxFmp4BlobsToWritable(blobA, blobB, writable, onProgress) {
+    if (!blobA || !blobA.size) {
+      throw new Error('缺少视频轨数据');
+    }
+    if (!blobB || !blobB.size) {
+      throw new Error('缺少音频轨数据');
+    }
+    if (!writable || typeof writable.write !== 'function') {
+      throw new Error('缺少可写输出流');
+    }
+
+    const p1 = await parseFmp4TrackFromBlob(blobA);
+    const p2 = await parseFmp4TrackFromBlob(blobB);
+    const layout = pairTracksAndBuildLayout(p1.track, p2.track);
+    const videoBlob = layout.videoFirstArg ? p1.blob : p2.blob;
+    const audioBlob = layout.videoFirstArg ? p2.blob : p1.blob;
+
+    await writable.write(layout.ftyp);
+    await writable.write(layout.moov);
+    await writable.write(layout.mdatHeader);
+
+    let written = 0;
+    const total = layout.totalMdatPayload;
+    const reportDelta = function (delta) {
+      written += delta;
+      if (onProgress) onProgress(written, total);
+    };
+
+    for (let i = 0; i < layout.timeline.length; i++) {
+      const entry = layout.timeline[i];
+      const srcBlob = entry.kind === 'v' ? videoBlob : audioBlob;
+      const samples = entry.chunk.samples;
+      if (!samples.length) continue;
+
+      let runStart = samples[0].offset;
+      let runEnd = runStart + samples[0].size;
+      for (let s = 1; s < samples.length; s++) {
+        const samp = samples[s];
+        if (samp.offset === runEnd) {
+          runEnd += samp.size;
+        } else {
+          await writeBlobRangeInSlices(srcBlob, runStart, runEnd, writable, reportDelta);
+          runStart = samp.offset;
+          runEnd = runStart + samp.size;
+        }
+      }
+      await writeBlobRangeInSlices(srcBlob, runStart, runEnd, writable, reportDelta);
+    }
+
+    return { bytesWritten: layout.ftyp.byteLength + layout.moov.byteLength + layout.mdatHeader.byteLength + written };
+  }
+
+  root.VideoAssistantMp4Muxer = {
+    muxFmp4Tracks: muxFmp4Tracks,
+    muxFmp4BlobsToWritable: muxFmp4BlobsToWritable
   };
 })(globalThis);

@@ -118,9 +118,17 @@
         <label class="switch-row">
           <div>
             <div class="switch-title">全网通用嗅探模式</div>
-            <div class="switch-desc">开启后可嗅探任意网站的视频与 M3U8 流</div>
+            <div class="switch-desc">开启时会请求所有网站访问权限，可嗅探任意网站的视频与 M3U8 流</div>
           </div>
           <input type="checkbox" id="setUniversalSniff">
+        </label>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title">开启调试日志</div>
+            <div class="switch-desc">默认关闭；网站改版排查时开启，可在控制台查看解析诊断信息</div>
+          </div>
+          <input type="checkbox" id="setDebugMode">
         </label>
 
         <div class="field">

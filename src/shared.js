@@ -9,7 +9,44 @@
     convertWebpToPng: true,
     floatingButtonEnabled: true,
     universalSniff: false,
-    minVideoSizeKB: 100
+    minVideoSizeKB: 100,
+    debugMode: false
+  };
+
+  const ACTIONS = {
+    GET_TAB_MEDIA: 'GET_TAB_MEDIA',
+    TAB_MEDIA_UPDATED: 'TAB_MEDIA_UPDATED',
+    ACTIVE_VIDEO_UPDATED: 'ACTIVE_VIDEO_UPDATED',
+    SET_ACTIVE_VIDEO: 'SET_ACTIVE_VIDEO',
+    REPORT_MEDIA: 'REPORT_MEDIA',
+    REPORT_META_HINT: 'REPORT_META_HINT',
+    REPORT_MSE_INFO: 'REPORT_MSE_INFO',
+    CLEAR_TAB_MEDIA: 'CLEAR_TAB_MEDIA',
+    MEDIA_LIST_CLEARED: 'MEDIA_LIST_CLEARED',
+    DOWNLOAD_ITEM: 'DOWNLOAD_ITEM',
+    BATCH_DOWNLOAD: 'BATCH_DOWNLOAD',
+    DOWNLOAD_ALL_IMAGES: 'DOWNLOAD_ALL_IMAGES',
+    DOWNLOAD_ACTIVE_VIDEO: 'DOWNLOAD_ACTIVE_VIDEO',
+    DOWNLOAD_PROGRESS: 'DOWNLOAD_PROGRESS',
+    GET_SETTINGS: 'GET_SETTINGS',
+    SAVE_SETTINGS: 'SAVE_SETTINGS',
+    SETTINGS_UPDATED: 'SETTINGS_UPDATED',
+    TRIGGER_RECORD: 'TRIGGER_RECORD',
+    STOP_RECORD: 'STOP_RECORD',
+    START_VIDEO_RECORD: 'START_VIDEO_RECORD',
+    STOP_VIDEO_RECORD: 'STOP_VIDEO_RECORD',
+    GET_RECORD_STATE: 'GET_RECORD_STATE',
+    RECORD_STATE: 'RECORD_STATE',
+    SCAN_DOM_NOW: 'SCAN_DOM_NOW',
+    GET_ACTIVE_VIDEO_CONTEXT: 'GET_ACTIVE_VIDEO_CONTEXT',
+    OFFSCREEN_DOWNLOAD: 'OFFSCREEN_DOWNLOAD',
+    OFFSCREEN_PROGRESS: 'OFFSCREEN_PROGRESS',
+    OFFSCREEN_BLOB_READY: 'OFFSCREEN_BLOB_READY',
+    OFFSCREEN_FALLBACK_DIRECT: 'OFFSCREEN_FALLBACK_DIRECT',
+    OFFSCREEN_ERROR: 'OFFSCREEN_ERROR',
+    OFFSCREEN_UPDATE_REFERER: 'OFFSCREEN_UPDATE_REFERER',
+    OFFSCREEN_REVOKE_BLOB: 'OFFSCREEN_REVOKE_BLOB',
+    OFFSCREEN_GC_OPFS: 'OFFSCREEN_GC_OPFS'
   };
 
   const DOUYIN_DOMAINS = ['douyin.com', 'iesdouyin.com'];
@@ -22,6 +59,66 @@
   const XHS_DOMAINS = ['xiaohongshu.com', 'xhslink.com'];
   const BILI_DOMAINS = ['bilibili.com', 'b23.tv'];
 
+  const PLATFORM_CDN_DOMAINS = {
+    douyin: [
+      'douyinvod.com',
+      'douyinpic.com',
+      'bytevcloudapi.com',
+      'byteimg.com',
+      'bytedtos.com',
+      'ibytedtos.com',
+      'bytecdn.cn',
+      'bytegoofy.com',
+      'zjcdn.com',
+      'snssdk.com',
+      'ixigua.com',
+      'volccdn.com',
+      'volces.com',
+      'ecombdimg.com',
+      'amemv.com',
+      'pstatp.com',
+      'toutiao.com',
+      'toutiaovod.com'
+    ],
+    compass: [
+      'douyinvod.com',
+      'bytevcloudapi.com',
+      'zjcdn.com',
+      'snssdk.com',
+      'ixigua.com',
+      'volccdn.com',
+      'volces.com',
+      'ecombdimg.com',
+      'bytedtos.com',
+      'ibytedtos.com',
+      'bytecdn.cn',
+      'bytegoofy.com',
+      'byteimg.com',
+      'amemv.com',
+      'pstatp.com',
+      'toutiao.com',
+      'toutiaovod.com',
+      'akamaized.net',
+      'szbdyd.com'
+    ],
+    xhs: [
+      'xiaohongshu.com',
+      'ci.xiaohongshu.com',
+      'xhscdn.com',
+      'xhscdn.net'
+    ],
+    bilibili: [
+      'bilivideo.com',
+      'bilivideo.cn',
+      'hdslb.com',
+      'biliapi.net',
+      'biliapi.com',
+      'acgvideo.com',
+      'akamaized.net',
+      'szbdyd.com'
+    ]
+  };
+
   const KNOWN_VIDEO_CDN_PATTERNS = [
     'douyinvod.com',
     'bytevcloudapi.com',
@@ -32,16 +129,53 @@
     'volces.com',
     'ecombdimg.com',
     'bytedtos.com',
+    'ibytedtos.com',
+    'bytecdn.cn',
+    'bytegoofy.com',
     'amemv.com',
     'pstatp.com',
+    'toutiaovod.com',
     'xhscdn.com',
     'xhscdn.net',
     'bilivideo.com',
     'bilivideo.cn',
     'hdslb.com',
+    'acgvideo.com',
     'akamaized.net',
     'szbdyd.com'
   ];
+
+  const ALL_CDN_DOMAINS = Array.from(new Set(
+    PLATFORM_CDN_DOMAINS.douyin
+      .concat(PLATFORM_CDN_DOMAINS.compass)
+      .concat(PLATFORM_CDN_DOMAINS.xhs)
+      .concat(PLATFORM_CDN_DOMAINS.bilibili)
+  ));
+
+  // Scoped webRequest patterns (intentionally excludes bilivideo/xhscdn to avoid unnecessary SW wakeups)
+  const MEDIA_SNIFF_URL_PATTERNS = [
+    '*://*.douyinvod.com/*',
+    '*://*.bytevcloudapi.com/*',
+    '*://*.zjcdn.com/*',
+    '*://*.snssdk.com/*',
+    '*://*.ixigua.com/*',
+    '*://*.volccdn.com/*',
+    '*://*.volces.com/*',
+    '*://*.ecombdimg.com/*',
+    '*://*.bytedtos.com/*',
+    '*://*.amemv.com/*',
+    '*://*.pstatp.com/*',
+    '*://*.toutiaovod.com/*',
+    '*://*.akamaized.net/*',
+    '*://*.szbdyd.com/*',
+    '*://*.jinritemai.com/*',
+    '*://*.doudian.com/*',
+    '*://*.oceanengine.com/*',
+    '*://*.xingtu.cn/*',
+    '*://*/*.mp4*',
+    '*://*/*.m3u8*'
+  ];
+  const ALL_HTTP_URL_PATTERNS = ['http://*/*', 'https://*/*'];
 
   const STATIC_EXT_RE = /\.(jpg|jpeg|png|webp|gif|svg|heic|avif|ico|css|js|mjs|cjs|woff|woff2|ttf|otf|eot|json|xml|map|wasm)(\?|#|$)/i;
   const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|flv|mkv)(\?|#|$)/i;
@@ -49,6 +183,32 @@
   const M4S_EXT_RE = /\.m4s(\?|#|$)/i;
   const TS_EXT_RE = /\.ts(\?|#|$)/i;
   const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+  const SITE_SEGMENT_RE = /\s*[-_–|]\s*(?:(?:抖音|抖店|罗盘|巨量)(?:网页版|电商|罗盘|商家|后台|百应|千川|星图|引擎|纵横)*|电商罗盘|小红书|哔哩哔哩|bilibili)\s*$/i;
+
+  let debugModeEnabled = false;
+
+  function setDebugMode(enabled) {
+    debugModeEnabled = !!enabled;
+  }
+
+  function isDebugMode() {
+    return debugModeEnabled;
+  }
+
+  function debugLog(scope) {
+    if (!debugModeEnabled) return;
+    try {
+      const args = ['[视频助手][' + (scope || 'core') + ']'];
+      for (let i = 1; i < arguments.length; i++) {
+        args.push(arguments[i]);
+      }
+      if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+        console.debug.apply(console, args);
+      }
+    } catch (_) {
+      // Never fail due to console availability
+    }
+  }
 
   function safeParseUrl(url) {
     if (!url || typeof url !== 'string') return null;
@@ -59,10 +219,17 @@
     }
   }
 
+  function parseMinSizeKB(val) {
+    if (val === 0 || val === '0') return 0;
+    const n = typeof val === 'number' ? val : parseInt(String(val == null ? '' : val).trim(), 10);
+    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_SETTINGS.minVideoSizeKB;
+  }
+  const parseMinVideoSizeKB = parseMinSizeKB;
+
   function hostMatches(hostname, domainList) {
     if (!hostname) return false;
     const h = hostname.toLowerCase();
-    return domainList.some((d) => h === d || h.endsWith('.' + d));
+    return domainList.some(function (d) { return h === d || h.endsWith('.' + d); });
   }
 
   function isDouyinHost(hostname) {
@@ -79,6 +246,17 @@
 
   function isBiliHost(hostname) {
     return hostMatches(hostname, BILI_DOMAINS);
+  }
+
+  function getPlatform(hostname) {
+    if (isDouyinHost(hostname)) return 'douyin';
+    if (isXhsHost(hostname)) return 'xhs';
+    if (isBiliHost(hostname)) return 'bili';
+    return '';
+  }
+
+  function isStrictPlatformHost(hostname) {
+    return isDouyinHost(hostname) || isXhsHost(hostname) || isBiliHost(hostname);
   }
 
   function isSupportedPageUrl(url) {
@@ -106,11 +284,76 @@
     return '通用网页';
   }
 
+  function getRouteKey(url) {
+    const parsed = safeParseUrl(url);
+    if (!parsed) return '';
+    const platform = getPlatform(parsed.hostname);
+    if (platform === 'douyin') {
+      const m = parsed.pathname.match(/\/(?:video|note)\/(\d{10,})/);
+      if (m) return 'dy:' + m[1];
+      const mid = parsed.searchParams.get('modal_id') || '';
+      if (/^\d{10,}$/.test(mid)) return 'dy:' + mid;
+    } else if (platform === 'xhs') {
+      const m = parsed.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+      if (m) return 'xhs:' + m[1];
+    } else if (platform === 'bili') {
+      const bv = parsed.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+      if (bv) {
+        const p = parseInt(parsed.searchParams.get('p') || '1', 10);
+        return 'bili:' + bv[1] + '_p' + (p > 0 ? p : 1);
+      }
+      const ep = parsed.pathname.match(/\/bangumi\/play\/ep(\d+)/i);
+      if (ep) return 'bili:ep' + ep[1];
+    }
+    return '';
+  }
+  const getTabRouteKey = getRouteKey;
+
+  function getRouteEntityId(routeKey) {
+    if (!routeKey) return '';
+    const idx = routeKey.indexOf(':');
+    return idx >= 0 ? routeKey.slice(idx + 1) : '';
+  }
+
+  function extractCurrentEntityId(url) {
+    return getRouteEntityId(getTabRouteKey(url));
+  }
+
+  function getTabPageRouteKey(url) {
+    const parsed = safeParseUrl(url);
+    if (!parsed) return '';
+    const path = parsed.pathname.replace(/\/+$/, '') || '/';
+    if (isDouyinHost(parsed.hostname)) {
+      const dk = getTabRouteKey(url);
+      if (dk) return 'detail:' + dk;
+      const um = path.match(/^\/user\/([^/]+)/i);
+      if (um) return 'dy:page:/user/' + um[1] + ':' + (parsed.searchParams.get('showTab') || 'post');
+      const sm = path.match(/^\/search\/([^/]+)/i);
+      if (sm) return 'dy:page:/search/' + sm[1];
+      return 'dy:page:' + path;
+    }
+    if (isXhsHost(parsed.hostname)) {
+      const dk = getTabRouteKey(url);
+      if (dk) return 'detail:' + dk;
+      const um = path.match(/^\/user\/profile\/([^/]+)/i);
+      if (um) return 'xhs:page:/user/' + um[1];
+      if (path === '/search_result') return 'xhs:page:/search:' + (parsed.searchParams.get('keyword') || '');
+      return 'xhs:page:' + path;
+    }
+    if (isBiliHost(parsed.hostname)) {
+      const dk = getTabRouteKey(url);
+      if (dk) return 'detail:' + dk;
+      if (/^\/opus\/\d+|^\/read\/cv\d+/i.test(path)) return 'bili:detail:' + path;
+      return 'bili:page:' + parsed.hostname.toLowerCase() + path;
+    }
+    return '';
+  }
+
   function isKnownVideoCdn(url) {
     const parsed = safeParseUrl(url);
     if (!parsed) return false;
     const h = parsed.hostname.toLowerCase();
-    return KNOWN_VIDEO_CDN_PATTERNS.some((p) => h === p || h.endsWith('.' + p));
+    return KNOWN_VIDEO_CDN_PATTERNS.some(function (p) { return h === p || h.endsWith('.' + p); });
   }
 
   function isLikelyImageOrStaticUrl(url) {
@@ -162,92 +405,22 @@
     );
   }
 
-  // ---- Page identity ----
-  function getPlatform(hostname) {
-    if (isDouyinHost(hostname)) return 'douyin';
-    if (isXhsHost(hostname)) return 'xhs';
-    if (isBiliHost(hostname)) return 'bili';
-    return '';
-  }
-
-  // Detail-page key such as dy:<id>, xhs:<id>, bili:<BV>_p<part>, bili:ep<id>; '' on feeds and lists
-  function getRouteKey(url) {
-    const parsed = safeParseUrl(url);
-    if (!parsed) return '';
-    const platform = getPlatform(parsed.hostname);
-    if (platform === 'douyin') {
-      const m = parsed.pathname.match(/\/(?:video|note)\/(\d{10,})/);
-      if (m) return 'dy:' + m[1];
-      const mid = parsed.searchParams.get('modal_id') || '';
-      if (/^\d{10,}$/.test(mid)) return 'dy:' + mid;
-    } else if (platform === 'xhs') {
-      const m = parsed.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
-      if (m) return 'xhs:' + m[1];
-    } else if (platform === 'bili') {
-      const bv = parsed.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-      if (bv) {
-        const p = parseInt(parsed.searchParams.get('p') || '1', 10);
-        return 'bili:' + bv[1] + '_p' + (p > 0 ? p : 1);
-      }
-      const ep = parsed.pathname.match(/\/bangumi\/play\/ep(\d+)/i);
-      if (ep) return 'bili:ep' + ep[1];
-    }
-    return '';
-  }
-
-  function getRouteEntityId(routeKey) {
-    if (!routeKey) return '';
-    const idx = routeKey.indexOf(':');
-    return idx >= 0 ? routeKey.slice(idx + 1) : '';
-  }
-
-  const CARD_LINK_RULES = {
-    douyin: { selector: 'a[href*="/video/"], a[href*="/note/"]', re: /\/(?:video|note)\/(\d{10,})/ },
-    xhs: { selector: 'a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]', re: /\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/ },
-    bili: { selector: 'a[href*="/video/BV"]', re: /\/video\/(BV[a-zA-Z0-9]+)/i }
-  };
-
-  // Id of the card that contains this <video>, read from its links
-  function findCardLinkId(videoEl, platform) {
-    const rule = CARD_LINK_RULES[platform];
-    if (!rule) return '';
-    let el = videoEl;
-    for (let depth = 0; el && el !== document.body && depth < 10; depth++) {
-      try {
-        if (el.querySelectorAll('video').length >= 2) break;
-        if (platform === 'douyin' && el.getAttribute) {
-          const attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid');
-          if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
-        }
-        const ids = new Set();
-        el.querySelectorAll(rule.selector).forEach(function (link) {
-          const m = (link.getAttribute('href') || '').match(rule.re);
-          if (m) ids.add(m[1]);
-        });
-        if (ids.size >= 3) break;
-        if (ids.size === 1) return Array.from(ids)[0];
-      } catch (_) {}
-      el = el.parentElement;
-    }
-    return '';
-  }
-
-  // ---- Titles ----
-  const SITE_SEGMENT_RE = /\s*[-_–|]\s*(?:(?:抖音|抖店|罗盘|巨量)(?:网页版|电商|罗盘|商家|后台|百应|千川|星图|引擎|纵横)*|电商罗盘|小红书|哔哩哔哩|bilibili)\s*$/i;
-
   // 'A-B测试 - 抖音' -> 'A-B测试'. Only whole trailing site-name segments are removed
   function stripSiteSuffix(raw) {
     let t = typeof raw === 'string' ? raw.trim() : '';
     while (SITE_SEGMENT_RE.test(t)) t = t.replace(SITE_SEGMENT_RE, '').trim();
     return t;
   }
+  const stripSiteTitleSuffix = stripSiteSuffix;
 
-  // Removes Bilibili's page-title tail, but keeps words like 电影/番剧 that belong to the title
+  // Removes Bilibili's page-title tail, but keeps words like 电影/番剧/国创 that belong to the title
   function cleanBiliTitle(raw) {
     if (!raw || typeof raw !== 'string') return '';
     const t = raw.trim();
     if (t.includes('干杯~') || t.includes('(゜-゜)')) return '';
-    const cleaned = stripSiteSuffix(t.replace(/\s*[-_]\s*(?:番剧|国创|电影|电视剧|纪录片|综艺)\s*[-_].*(?:哔哩哔哩|bilibili)\s*$/i, ''));
+    const cleaned = stripSiteSuffix(
+      t.replace(/\s*[-_]\s*(?:番剧|国创|电影|电视剧|纪录片|综艺)\s*[-_].*(?:哔哩哔哩|bilibili)\s*$/i, '')
+    );
     return /^(?:哔哩哔哩|bilibili)$/i.test(cleaned) ? '' : cleaned;
   }
 
@@ -281,7 +454,44 @@
     return !episodeRe.test(before) && !episodeRe.test(after);
   }
 
-  // ---- Matching a playing video to a captured item ----
+  const CARD_LINK_RULES = {
+    douyin: { selector: 'a[href*="/video/"], a[href*="/note/"]', re: /\/(?:video|note)\/(\d{10,})/ },
+    xhs: { selector: 'a[href*="/explore/"], a[href*="/discovery/item/"], a[href*="/note/"]', re: /\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/ },
+    bili: { selector: 'a[href*="/video/BV"]', re: /\/video\/(BV[a-zA-Z0-9]+)/i }
+  };
+
+  function findCardLinkId(videoEl, platform) {
+    const rule = CARD_LINK_RULES[platform];
+    if (!rule || !videoEl || typeof videoEl.parentElement === 'undefined') return '';
+    let el = videoEl;
+    const docBody = typeof document !== 'undefined' ? document.body : null;
+    for (let depth = 0; el && el !== docBody && depth < 10; depth++) {
+      try {
+        if (el.querySelectorAll && el.querySelectorAll('video').length >= 2) break;
+        if (platform === 'douyin' && el.getAttribute) {
+          const attrId = el.getAttribute('data-aweme-id') || el.getAttribute('data-e2e-vid');
+          if (attrId && /^\d{10,}$/.test(attrId)) return attrId;
+        }
+        const ids = new Set();
+        const links = el.querySelectorAll ? el.querySelectorAll(rule.selector) : [];
+        for (let i = 0; i < links.length; i++) {
+          const m = (links[i].getAttribute('href') || '').match(rule.re);
+          if (m) ids.add(m[1]);
+        }
+        if (ids.size >= 3) break;
+        if (ids.size === 1) return Array.from(ids)[0];
+      } catch (err) {
+        debugLog('shared', 'findCardLinkId error', err);
+      }
+      el = el.parentElement;
+    }
+    return '';
+  }
+
+  function extractCardEntityIdFromDom(video, hostname) {
+    return findCardLinkId(video, getPlatform(hostname));
+  }
+
   function isVideoItem(it) {
     return !!it && (it.mediaType === 'dash' || it.mediaType === 'video' || it.mediaType === 'm3u8');
   }
@@ -310,7 +520,7 @@
     if (!settings || settings.preferH264 !== false) {
       return pool.find(function (it) { return it.codec === 'H.264'; }) || pool[0];
     }
-    // H.264 preference off: best resolution first, then the newer codec
+    // H.264 preference off: best resolution first, then newer codec
     return pool.reduce(function (best, it) {
       const diff = qualityRank(it) - qualityRank(best);
       if (diff !== 0) return diff > 0 ? it : best;
@@ -318,8 +528,7 @@
     });
   }
 
-  // The one place that decides which captured item belongs to a <video>.
-  // Returns { item, direct, stop }: direct = play its own http src, stop = do not guess any further
+  // Canonical matcher: returns { item, direct, stop }
   function findVideoForHint(items, rawHint, settings) {
     const hint = rawHint || {};
     const videos = (items || []).filter(isVideoItem);
@@ -342,7 +551,7 @@
       return exact ? hit(exact) : { item: null, direct: true, stop: false };
     }
 
-    // The id is known but was not captured: items carrying another id are other videos
+    // Known id not yet captured: items carrying another id belong to other videos
     const idKnown = !!platform && ids.length > 0;
     const pool = idKnown ? videos.filter(function (it) { return !it.awemeId; }) : videos;
 
@@ -362,8 +571,43 @@
     return { item: null, direct: false, stop: idKnown };
   }
 
-  // Images of the post being viewed. On Douyin/XHS, returns [] when several posts were captured
-  // and none of postIds says which one is meant
+  function matchVideoItemByHint(items, videoHint, settings, options) {
+    const allowFallback = !options || options.allowFallback !== false;
+    const allowDirectReturn = !!(options && options.allowDirectReturn);
+    const makeDirectId = (options && options.makeDirectId) || function () { return 'direct_' + Date.now(); };
+    const hint = videoHint || {};
+    const res = findVideoForHint(items, hint, settings);
+    if (res.item) return res.item;
+    if (res.direct) {
+      if (!allowDirectReturn) return null;
+      const pageParsed = safeParseUrl(hint.pageUrl || '');
+      return {
+        id: makeDirectId(),
+        url: hint.currentSrc,
+        mediaType: isM3u8Url(hint.currentSrc) ? 'm3u8' : 'video',
+        title: hint.nearbyTitle || '',
+        cover: hint.poster || '',
+        width: hint.width || 0,
+        height: hint.height || 0,
+        duration: hint.duration || 0,
+        pageUrl: hint.pageUrl || '',
+        referer: pageParsed ? pageParsed.origin + '/' : '',
+        siteLabel: getSiteLabel(hint.pageUrl || ''),
+        source: 'dom'
+      };
+    }
+    if (res.stop || !allowFallback) return null;
+    const videos = (items || []).filter(isVideoItem);
+    const dashItems = videos.filter(function (it) { return it.mediaType === 'dash'; });
+    if (dashItems.length) return pickPreferredVideo(dashItems, settings);
+    const apiItems = videos.filter(function (it) { return it.source === 'api'; });
+    if (apiItems.length) return pickPreferredVideo(apiItems, settings);
+    if (!videos.length) return null;
+    if (!videos[0].title && hint.nearbyTitle) videos[0].title = hint.nearbyTitle;
+    return videos[0];
+  }
+
+  // Images of the post being viewed; returns [] on Douyin/XHS when multiple posts exist and none matches postIds
   function selectPostImages(items, postIds) {
     const images = (items || []).filter(function (it) { return it && it.mediaType === 'image'; });
     const post = images.filter(function (it) { return !it.isCover; });
@@ -384,10 +628,28 @@
     });
   }
 
-  // 0 is valid and means "no minimum"
-  function parseMinSizeKB(value) {
-    const n = parseInt(value, 10);
-    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_SETTINGS.minVideoSizeKB;
+  function formatItemDisplayTitle(item) {
+    if (!item) return '素材';
+    const baseTitle = item.title || item.hintTitle || (item.siteLabel || '素材') + (item.awemeId ? ' #' + String(item.awemeId).slice(-6) : '');
+    if (item.mediaType === 'image' && !item.isCover && typeof item.imageIndex === 'number') {
+      return baseTitle + ' [图' + (item.imageIndex + 1) + ']';
+    }
+    return baseTitle;
+  }
+
+  function formatItemBadgeLabel(item) {
+    if (!item) return { text: '网络嗅探', cls: '' };
+    if (item.mediaType === 'dash') {
+      const text = item.platform === 'bilibili' ? 'B站合成MP4' : (item.platform === 'douyin' ? '抖音合成MP4' : '音画合成MP4');
+      return { text: text, cls: 'dash' };
+    }
+    if (item.isLivePhoto) return { text: '实况图', cls: 'live' };
+    if (item.mediaType === 'image') return { text: item.isCover ? '原图封面' : '原图', cls: 'orig' };
+    if (item.platform === 'xhs' && item.source === 'api') return { text: '小红书无水印', cls: 'xhs' };
+    if (item.source === 'api') return { text: 'API无水印', cls: 'api' };
+    if (item.mediaType === 'm3u8') return { text: 'HLS流', cls: 'm3u8' };
+    if (item.source === 'dom') return { text: '页面直链', cls: '' };
+    return { text: '网络嗅探', cls: '' };
   }
 
   // Original-image URL helpers (Xiaohongshu & Bilibili)
@@ -397,7 +659,6 @@
     if (u.startsWith('//')) u = 'https:' + u;
     u = u.replace(/^http:\/\//i, 'https://');
     if (/hdslb\.com/i.test(u)) {
-      // Strip trailing @640w_400h_1c.webp style resize directives
       u = u.replace(/@[^/?#]*(\?|$)/, '$1');
     }
     return u;
@@ -424,7 +685,7 @@
 
   function buildXhsOriginalImageUrls(rawUrl, traceId) {
     const urls = [];
-    const pushUnique = (u) => {
+    const pushUnique = function (u) {
       if (!u || typeof u !== 'string') return;
       let normalized = u.trim();
       if (normalized.startsWith('//')) normalized = 'https:' + normalized;
@@ -450,7 +711,8 @@
     const path = parsed.pathname.replace(/\/+$/, '');
     const keepKeys = ['v', 'vid', 'video_id', 'a', 'br', 'bt', 'mime_type', 'uri', 'tos'];
     const parts = [];
-    for (const k of keepKeys) {
+    for (let i = 0; i < keepKeys.length; i++) {
+      const k = keepKeys[i];
       const val = parsed.searchParams.get(k);
       if (val !== null && val !== '') {
         parts.push(k + '=' + val);
@@ -471,8 +733,8 @@
     const parsed = safeParseUrl(url);
     if (!parsed) return null;
     const candidates = ['x-expires', 'expire', 'expires', 'deadline', 'exp'];
-    for (const key of candidates) {
-      const raw = parsed.searchParams.get(key);
+    for (let i = 0; i < candidates.length; i++) {
+      const raw = parsed.searchParams.get(candidates[i]);
       if (!raw) continue;
       let num = NaN;
       if (/^\d{9,13}$/.test(raw)) {
@@ -555,7 +817,9 @@
 
     let rawTitle = (item && item.title) ? String(item.title).trim() : '';
     const isBili = item && item.platform === 'bilibili';
-    if (isBili) rawTitle = cleanBiliTitle(rawTitle);
+    if (isBili && rawTitle) {
+      rawTitle = cleanBiliTitle(rawTitle);
+    }
     const rawAuthor = (item && item.author) ? String(item.author).trim() : '';
     const rawId = item && item.awemeId ? String(item.awemeId) : '';
     const idTail = rawId
@@ -658,20 +922,37 @@
     return isDouyinHost(h) || isCompassSuiteHost(h) || isXhsHost(h) || isBiliHost(h);
   }
 
-  root.DyCompassShared = {
+  root.VideoAssistantShared = {
     DEFAULT_SETTINGS,
+    ACTIONS,
     DOUYIN_DOMAINS,
     COMPASS_SUITE_DOMAINS,
     XHS_DOMAINS,
     BILI_DOMAINS,
+    PLATFORM_CDN_DOMAINS,
     KNOWN_VIDEO_CDN_PATTERNS,
+    ALL_CDN_DOMAINS,
+    MEDIA_SNIFF_URL_PATTERNS,
+    ALL_HTTP_URL_PATTERNS,
+    setDebugMode,
+    isDebugMode,
+    debugLog,
     safeParseUrl,
+    parseMinSizeKB,
+    parseMinVideoSizeKB,
+    getPlatform,
     isDouyinHost,
     isCompassSuiteHost,
     isXhsHost,
     isBiliHost,
+    isStrictPlatformHost,
     isSupportedPageUrl,
     getSiteLabel,
+    getRouteKey,
+    getTabRouteKey,
+    getRouteEntityId,
+    extractCurrentEntityId,
+    getTabPageRouteKey,
     isKnownVideoCdn,
     isLikelyImageOrStaticUrl,
     isM3u8Url,
@@ -679,19 +960,22 @@
     isVideoExtUrl,
     isTsSegmentUrl,
     isAudioHintUrl,
-    getPlatform,
-    getRouteKey,
-    getRouteEntityId,
-    findCardLinkId,
-    stripSiteSuffix,
     cleanBiliTitle,
+    stripSiteSuffix,
+    stripSiteTitleSuffix,
     isPlayerUiLabel,
+    normalizeTitleForMatch,
     titlesMatch,
+    findCardLinkId,
+    extractCardEntityIdFromDom,
     itemHasId,
+    qualityRank,
     pickPreferredVideo,
     findVideoForHint,
+    matchVideoItemByHint,
     selectPostImages,
-    parseMinSizeKB,
+    formatItemDisplayTitle,
+    formatItemBadgeLabel,
     stripBiliImageResize,
     extractXhsImageKey,
     buildXhsOriginalImageUrls,

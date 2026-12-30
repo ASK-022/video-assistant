@@ -3,7 +3,7 @@
   "minimum_chrome_version": "111",
   "name": "视频助手",
   "short_name": "视频助手",
-  "version": "1.4.1",
+  "version": "2.0.0",
   "description": "支持抖音、抖音电商罗盘/抖店/百应/千川/星图、小红书（无水印视频/原图图集/实况图）及 B站（多清晰度无损合成 MP4/原图动态与封面）一键下载。",
   "icons": {
     "16": "icons/icon16.png",
@@ -29,24 +29,88 @@
     "scripting"
   ],
   "host_permissions": [
-    "<all_urls>"
+    "*://*.douyin.com/*",
+    "*://*.iesdouyin.com/*",
+    "*://*.jinritemai.com/*",
+    "*://*.doudian.com/*",
+    "*://*.oceanengine.com/*",
+    "*://*.xingtu.cn/*",
+    "*://*.xiaohongshu.com/*",
+    "*://*.xhslink.com/*",
+    "*://*.bilibili.com/*",
+    "*://*.b23.tv/*",
+    "*://*.douyinvod.com/*",
+    "*://*.douyinpic.com/*",
+    "*://*.bytevcloudapi.com/*",
+    "*://*.byteimg.com/*",
+    "*://*.bytedtos.com/*",
+    "*://*.ibytedtos.com/*",
+    "*://*.bytecdn.cn/*",
+    "*://*.bytegoofy.com/*",
+    "*://*.zjcdn.com/*",
+    "*://*.snssdk.com/*",
+    "*://*.ixigua.com/*",
+    "*://*.volccdn.com/*",
+    "*://*.volces.com/*",
+    "*://*.ecombdimg.com/*",
+    "*://*.amemv.com/*",
+    "*://*.pstatp.com/*",
+    "*://*.toutiao.com/*",
+    "*://*.toutiaovod.com/*",
+    "*://*.xhscdn.com/*",
+    "*://*.xhscdn.net/*",
+    "*://*.bilivideo.com/*",
+    "*://*.bilivideo.cn/*",
+    "*://*.hdslb.com/*",
+    "*://*.biliapi.net/*",
+    "*://*.biliapi.com/*",
+    "*://*.acgvideo.com/*",
+    "*://*.akamaized.net/*",
+    "*://*.szbdyd.com/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
-    "service_worker": "src/background.js"
+    "service_worker": "src/background/index.js",
+    "type": "module"
   },
   "content_scripts": [
     {
       "matches": [
         "*://*.douyin.com/*",
-        "*://*.iesdouyin.com/*",
+        "*://*.iesdouyin.com/*"
+      ],
+      "js": [
+        "src/injected/core.js",
+        "src/injected/douyin.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
         "*://*.xiaohongshu.com/*",
-        "*://*.xhslink.com/*",
+        "*://*.xhslink.com/*"
+      ],
+      "js": [
+        "src/injected/core.js",
+        "src/injected/xhs.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
         "*://*.bilibili.com/*",
         "*://*.b23.tv/*"
       ],
       "js": [
-        "src/shared.js",
-        "src/injected.js"
+        "src/injected/core.js",
+        "src/injected/bilibili.js"
       ],
       "world": "MAIN",
       "run_at": "document_start",
@@ -63,7 +127,9 @@
       ],
       "js": [
         "src/shared.js",
-        "src/content.js"
+        "src/content/core.js",
+        "src/content/recorder.js",
+        "src/content/floating-ui.js"
       ],
       "run_at": "document_start",
       "all_frames": false
@@ -76,8 +142,9 @@
         "*://*.xingtu.cn/*"
       ],
       "js": [
-        "src/shared.js",
-        "src/injected.js"
+        "src/injected/core.js",
+        "src/injected/douyin.js",
+        "src/injected/compass.js"
       ],
       "world": "MAIN",
       "run_at": "document_start",
@@ -92,7 +159,9 @@
       ],
       "js": [
         "src/shared.js",
-        "src/content.js"
+        "src/content/core.js",
+        "src/content/recorder.js",
+        "src/content/floating-ui.js"
       ],
       "run_at": "document_start",
       "all_frames": true

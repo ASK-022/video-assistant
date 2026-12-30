@@ -1,7 +1,8 @@
 (function () {
   'use strict';
 
-  const S = globalThis.DyCompassShared;
+  const S = globalThis.VideoAssistantShared;
+  const ACTIONS = S.ACTIONS;
 
   const state = {
     tabId: null,
@@ -18,6 +19,11 @@
     isRecording: false,
     recordElapsed: 0
   };
+
+  // Bug #13a fix: track rendered cards by itemId so progress updates patch DOM in-place (zero list rebuild)
+  const RENDER_INTERVAL_MS = 250;
+  let renderTimer = null;
+  const cardMap = new Map();
 
   const els = {
     siteDot: document.getElementById('siteDot'),
@@ -48,6 +54,7 @@
     setConvertWebpToPng: document.getElementById('setConvertWebpToPng'),
     setFloatingEnabled: document.getElementById('setFloatingEnabled'),
     setUniversalSniff: document.getElementById('setUniversalSniff'),
+    setDebugMode: document.getElementById('setDebugMode'),
     setMinSizeKB: document.getElementById('setMinSizeKB'),
     btnSaveSettings: document.getElementById('btnSaveSettings'),
     saveHint: document.getElementById('saveHint')
@@ -77,6 +84,19 @@
     });
   }
 
+  function requestUniversalHostPermission(onDone) {
+    if (!chrome.permissions || typeof chrome.permissions.request !== 'function') {
+      onDone(true);
+      return;
+    }
+    try {
+      chrome.permissions.request({ origins: S.ALL_HTTP_URL_PATTERNS }, function (granted) {
+        onDone(!!granted && !chrome.runtime.lastError);
+      });
+    } catch (_) {
+      onDone(false);
+    }
+  }
 
   function isItemActive(item) {
     const av = state.activeVideo;
@@ -192,10 +212,49 @@
     return wrap;
   }
 
+  function getDownloadBtnLabel(item, prog) {
+    if (prog && prog.status === 'complete') return '已保存 · 再下';
+    if (prog && prog.status === 'downloading') return '下载中...';
+    if (item.mediaType === 'dash') return '合成下载';
+    if (item.mediaType === 'image') return '下载原图';
+    return '下载';
+  }
+
+  function applyCardProgress(entry, prog) {
+    if (!entry) return;
+    const item = entry.item;
+    if (prog && (prog.status === 'downloading' || prog.status === 'error' || prog.status === 'complete')) {
+      if (!entry.progressWrap) {
+        const pw = document.createElement('div');
+        pw.className = 'progress-wrap';
+        const pb = document.createElement('div');
+        pb.className = 'progress-bar';
+        const fill = document.createElement('div');
+        fill.className = 'progress-fill';
+        pb.appendChild(fill);
+        const pt = document.createElement('div');
+        pt.className = 'progress-text';
+        pw.appendChild(pb);
+        pw.appendChild(pt);
+        entry.card.insertBefore(pw, entry.actions);
+        entry.progressWrap = pw;
+        entry.progressFill = fill;
+        entry.progressText = pt;
+      }
+      entry.progressFill.className = 'progress-fill' + (prog.status === 'error' ? ' error' : '');
+      entry.progressFill.style.width = (prog.status === 'complete' ? 100 : (prog.percent || 5)) + '%';
+      entry.progressText.className = 'progress-text' + (prog.status === 'error' ? ' error' : '');
+      entry.progressText.textContent = prog.message || (prog.status === 'complete' ? '已保存' : ('下载中 ' + (prog.percent || 0) + '%'));
+    }
+    entry.btnDl.className = 'btn-dl' + (prog && prog.status === 'complete' ? ' done' : '');
+    entry.btnDl.textContent = getDownloadBtnLabel(item, prog);
+  }
+
   function renderCard(item) {
     const activeMatch = isItemActive(item);
     const card = document.createElement('div');
     card.className = 'card' + (activeMatch ? ' is-active' : '');
+    card.dataset.itemId = item.id;
 
     const top = document.createElement('div');
     top.className = 'card-top';
@@ -232,10 +291,7 @@
 
     const title = document.createElement('div');
     title.className = 'card-title';
-    const baseTitle = item.title || item.hintTitle || (item.siteLabel || '素材') + (item.awemeId ? ' #' + String(item.awemeId).slice(-6) : '');
-    const displayTitle = (item.mediaType === 'image' && !item.isCover && typeof item.imageIndex === 'number')
-      ? baseTitle + ' [图' + (item.imageIndex + 1) + ']'
-      : baseTitle;
+    const displayTitle = S.formatItemDisplayTitle(item);
     title.textContent = displayTitle;
     title.title = displayTitle;
     body.appendChild(title);
@@ -249,28 +305,9 @@
 
     const badges = document.createElement('div');
     badges.className = 'badges';
-    if (activeMatch) {
-      badges.appendChild(makeBadge('当前视频', 'current'));
-    }
-    if (item.mediaType === 'dash') {
-      const dashLabel = item.platform === 'bilibili' ? 'B站合成MP4' : (item.platform === 'douyin' ? '抖音合成MP4' : '音画合成MP4');
-      badges.appendChild(makeBadge(dashLabel, 'dash'));
-    } else if (item.isLivePhoto) {
-      badges.appendChild(makeBadge('实况图', 'live'));
-    } else if (item.mediaType === 'image') {
-      badges.appendChild(makeBadge(item.isCover ? '原图封面' : '原图', 'orig'));
-    } else if (item.platform === 'xhs' && item.source === 'api') {
-      badges.appendChild(makeBadge('小红书无水印', 'xhs'));
-    } else if (item.source === 'api') {
-      badges.appendChild(makeBadge('API无水印', 'api'));
-    } else if (item.mediaType === 'm3u8') {
-      badges.appendChild(makeBadge('HLS流', 'm3u8'));
-    } else if (item.source === 'dom') {
-      badges.appendChild(makeBadge('页面直链', ''));
-    } else {
-      badges.appendChild(makeBadge('网络嗅探', ''));
-    }
-
+    if (activeMatch) badges.appendChild(makeBadge('当前视频', 'current'));
+    const bInfo = S.formatItemBadgeLabel(item);
+    badges.appendChild(makeBadge(bInfo.text, bInfo.cls));
     if (item.quality) badges.appendChild(makeBadge(item.quality, 'quality'));
     if (item.codec) badges.appendChild(makeBadge(item.codec, 'codec'));
     if (item.splitDashWarning) badges.appendChild(makeBadge('音画分离提示', 'warn'));
@@ -294,25 +331,6 @@
     top.appendChild(body);
     card.appendChild(top);
 
-    const prog = state.progressByItemId[item.id];
-    card.dataset.status = (prog && prog.status) || '';
-    if (prog && (prog.status === 'downloading' || prog.status === 'error' || prog.status === 'complete')) {
-      const pw = document.createElement('div');
-      pw.className = 'progress-wrap';
-      const pb = document.createElement('div');
-      pb.className = 'progress-bar';
-      const fill = document.createElement('div');
-      fill.className = 'progress-fill' + (prog.status === 'error' ? ' error' : '');
-      fill.style.width = (prog.status === 'complete' ? 100 : (prog.percent || 5)) + '%';
-      pb.appendChild(fill);
-      const pt = document.createElement('div');
-      pt.className = 'progress-text' + (prog.status === 'error' ? ' error' : '');
-      pt.textContent = prog.message || (prog.status === 'complete' ? '已保存' : ('下载中 ' + (prog.percent || 0) + '%'));
-      pw.appendChild(pb);
-      pw.appendChild(pt);
-      card.appendChild(pw);
-    }
-
     const actions = document.createElement('div');
     actions.className = 'card-actions';
 
@@ -331,15 +349,11 @@
 
     const btnDl = document.createElement('button');
     btnDl.type = 'button';
-    btnDl.className = 'btn-dl' + (prog && prog.status === 'complete' ? ' done' : '');
-    btnDl.textContent = prog && prog.status === 'complete'
-      ? '已保存 · 再下'
-      : (prog && prog.status === 'downloading' ? '下载中...' : (item.mediaType === 'dash' ? '合成下载' : (item.mediaType === 'image' ? '下载原图' : '下载')));
+    btnDl.className = 'btn-dl';
+    btnDl.textContent = getDownloadBtnLabel(item, state.progressByItemId[item.id]);
     btnDl.addEventListener('click', function () {
-      sendMsg({ action: 'DOWNLOAD_ITEM', itemId: item.id, tabId: state.tabId }).then(function (res) {
-        if (!res || !res.ok) {
-          showToast((res && res.message) || '启动下载失败', true);
-        }
+      sendMsg({ action: ACTIONS.DOWNLOAD_ITEM, itemId: item.id, tabId: state.tabId }).then(function (res) {
+        if (!res || !res.ok) showToast((res && res.message) || '启动下载失败', true);
       });
     });
 
@@ -347,34 +361,23 @@
     actions.appendChild(btnDl);
     card.appendChild(actions);
 
+    const entry = {
+      item: item,
+      card: card,
+      actions: actions,
+      btnDl: btnDl,
+      progressWrap: null,
+      progressFill: null,
+      progressText: null
+    };
+    cardMap.set(item.id, entry);
+    applyCardProgress(entry, state.progressByItemId[item.id]);
     return card;
   }
-
-  const RENDER_INTERVAL_MS = 250;
-  let renderTimer = null;
-  const cardById = new Map();
 
   function scheduleRender() {
     if (renderTimer) return;
     renderTimer = setTimeout(render, RENDER_INTERVAL_MS);
-  }
-
-  // Refresh one card in place instead of rebuilding the whole list
-  function refreshCard(itemId) {
-    const oldCard = cardById.get(itemId);
-    const item = oldCard && state.items.find(function (it) { return it.id === itemId; });
-    if (!item) return;
-    const prog = state.progressByItemId[itemId];
-    const fill = oldCard.querySelector('.progress-fill');
-    const text = oldCard.querySelector('.progress-text');
-    if (prog && prog.status === 'downloading' && oldCard.dataset.status === 'downloading' && fill && text) {
-      fill.style.width = (prog.percent || 5) + '%';
-      text.textContent = prog.message || ('下载中 ' + (prog.percent || 0) + '%');
-      return;
-    }
-    const card = renderCard(item);
-    cardById.set(itemId, card);
-    oldCard.replaceWith(card);
   }
 
   function render() {
@@ -382,11 +385,11 @@
       clearTimeout(renderTimer);
       renderTimer = null;
     }
-    cardById.clear();
     updateHeader();
     updateCounts();
     const visible = getVisibleItems();
     updateBatchUi(visible);
+    cardMap.clear();
     els.mediaList.textContent = '';
 
     if (!visible.length) {
@@ -396,9 +399,7 @@
 
     const frag = document.createDocumentFragment();
     visible.forEach(function (item) {
-      const card = renderCard(item);
-      cardById.set(item.id, card);
-      frag.appendChild(card);
+      frag.appendChild(renderCard(item));
     });
     els.mediaList.appendChild(frag);
   }
@@ -421,11 +422,24 @@
     els.setConvertWebpToPng.checked = cfg.convertWebpToPng !== false;
     els.setFloatingEnabled.checked = cfg.floatingButtonEnabled !== false && cfg.floatingButtonMode !== 'off';
     els.setUniversalSniff.checked = !!cfg.universalSniff;
-    els.setMinSizeKB.value = String(cfg.minVideoSizeKB != null ? cfg.minVideoSizeKB : 100);
+    if (els.setDebugMode) els.setDebugMode.checked = !!cfg.debugMode;
+    els.setMinSizeKB.value = String(S.parseMinVideoSizeKB(cfg.minVideoSizeKB));
+  }
+
+  function syncUniversalPermissionUi() {
+    if (!chrome.permissions || typeof chrome.permissions.contains !== 'function') return;
+    chrome.permissions.contains({ origins: S.ALL_HTTP_URL_PATTERNS }, function (granted) {
+      if (state.settings.universalSniff && !granted) {
+        state.settings.universalSniff = false;
+        els.setUniversalSniff.checked = false;
+        updateHeader();
+        sendMsg({ action: ACTIONS.SAVE_SETTINGS, settings: { universalSniff: false } });
+      }
+    });
   }
 
   function refreshData() {
-    sendMsg({ action: 'GET_TAB_MEDIA' }).then(function (res) {
+    sendMsg({ action: ACTIONS.GET_TAB_MEDIA }).then(function (res) {
       if (!res || !res.ok) return;
       state.tabId = res.tabId;
       state.tabUrl = res.tabUrl || '';
@@ -434,6 +448,8 @@
       state.items = Array.isArray(res.items) ? res.items : [];
       state.activeVideo = res.activeVideo || null;
       state.settings = Object.assign({}, S.DEFAULT_SETTINGS, res.settings || {});
+      state.settings.minVideoSizeKB = S.parseMinVideoSizeKB(state.settings.minVideoSizeKB);
+      S.setDebugMode(!!state.settings.debugMode);
 
       if (res.activeDownloads && typeof res.activeDownloads === 'object') {
         Object.keys(res.activeDownloads).forEach(function (dlId) {
@@ -444,21 +460,47 @@
 
       loadSettingsIntoForm(state.settings);
       render();
+      syncUniversalPermissionUi();
 
       if (state.tabId) {
-        chrome.tabs.sendMessage(state.tabId, { action: 'GET_ACTIVE_VIDEO_CONTEXT' }, function (ctx) {
+        chrome.tabs.sendMessage(state.tabId, { action: ACTIONS.GET_ACTIVE_VIDEO_CONTEXT }, function (ctx) {
           if (chrome.runtime.lastError || !ctx || !ctx.activeVideo) return;
           if (ctx.activeVideo.awemeId || ctx.activeVideo.currentNoteId || ctx.activeVideo.title) {
             state.activeVideo = ctx.activeVideo;
             render();
           }
         });
-        chrome.tabs.sendMessage(state.tabId, { action: 'GET_RECORD_STATE' }, function (rec) {
+        chrome.tabs.sendMessage(state.tabId, { action: ACTIONS.GET_RECORD_STATE }, function (rec) {
           if (chrome.runtime.lastError || !rec) return;
           state.isRecording = !!rec.recording;
           state.recordElapsed = rec.elapsed || 0;
           syncRecordButton();
         });
+      }
+    });
+  }
+
+  function commitSettings(universalAllowed) {
+    const nextSettings = {
+      folderName: els.setFolderName.value.trim() || '视频助手',
+      useDateSubfolder: els.setDateSubfolder.checked,
+      filenameTemplate: els.setFilenameTemplate.value || 'author_title',
+      preferH264: els.setPreferH264.checked,
+      convertWebpToPng: els.setConvertWebpToPng.checked,
+      floatingButtonEnabled: els.setFloatingEnabled.checked,
+      floatingButtonMode: undefined,
+      universalSniff: !!universalAllowed,
+      debugMode: !!(els.setDebugMode && els.setDebugMode.checked),
+      // Bug #9 fix: preserve 0 KB
+      minVideoSizeKB: S.parseMinVideoSizeKB(els.setMinSizeKB.value)
+    };
+    sendMsg({ action: ACTIONS.SAVE_SETTINGS, settings: nextSettings }).then(function (res) {
+      if (res && res.ok) {
+        state.settings = res.settings;
+        S.setDebugMode(!!res.settings.debugMode);
+        els.saveHint.hidden = false;
+        updateHeader();
+        setTimeout(function () { els.saveHint.hidden = true; }, 2200);
       }
     });
   }
@@ -489,12 +531,9 @@
 
   els.btnDownloadAllImages.addEventListener('click', function () {
     const ids = getPostImages().map(function (it) { return it.id; });
-    sendMsg({ action: 'DOWNLOAD_ALL_IMAGES', tabId: state.tabId, itemIds: ids }).then(function (res) {
-      if (res && res.ok) {
-        showToast('已加入 ' + res.queued + ' 张原图到下载队列', false);
-      } else {
-        showToast((res && res.message) || '当前页未检测到原图', true);
-      }
+    sendMsg({ action: ACTIONS.DOWNLOAD_ALL_IMAGES, tabId: state.tabId, itemIds: ids }).then(function (res) {
+      if (res && res.ok) showToast('已加入 ' + res.queued + ' 张原图到下载队列', false);
+      else showToast((res && res.message) || '当前页未检测到原图', true);
     });
   });
 
@@ -502,18 +541,15 @@
     const visibleIds = new Set(getVisibleItems().map(function (it) { return it.id; }));
     const ids = Array.from(state.selectedIds).filter(function (id) { return visibleIds.has(id); });
     if (!ids.length) return;
-    sendMsg({ action: 'BATCH_DOWNLOAD', tabId: state.tabId, itemIds: ids }).then(function (res) {
-      if (res && res.ok) {
-        showToast('已加入 ' + res.queued + ' 个任务到下载队列', false);
-      } else {
-        showToast('批量下载启动失败', true);
-      }
+    sendMsg({ action: ACTIONS.BATCH_DOWNLOAD, tabId: state.tabId, itemIds: ids }).then(function (res) {
+      if (res && res.ok) showToast('已加入 ' + res.queued + ' 个任务到下载队列', false);
+      else showToast('批量下载启动失败', true);
     });
   });
 
   els.btnRefresh.addEventListener('click', function () {
     if (state.tabId) {
-      chrome.tabs.sendMessage(state.tabId, { action: 'SCAN_DOM_NOW' }, function () {
+      chrome.tabs.sendMessage(state.tabId, { action: ACTIONS.SCAN_DOM_NOW }, function () {
         void chrome.runtime.lastError;
         setTimeout(refreshData, 250);
       });
@@ -525,7 +561,7 @@
 
   els.btnClear.addEventListener('click', function () {
     if (!state.tabId) return;
-    sendMsg({ action: 'CLEAR_TAB_MEDIA', tabId: state.tabId }).then(function () {
+    sendMsg({ action: ACTIONS.CLEAR_TAB_MEDIA, tabId: state.tabId }).then(function () {
       state.items = [];
       state.selectedIds.clear();
       render();
@@ -545,36 +581,39 @@
     els.mainView.hidden = false;
   });
 
-  els.btnSaveSettings.addEventListener('click', function () {
-    const nextSettings = {
-      folderName: els.setFolderName.value.trim() || '视频助手',
-      useDateSubfolder: els.setDateSubfolder.checked,
-      filenameTemplate: els.setFilenameTemplate.value || 'author_title',
-      preferH264: els.setPreferH264.checked,
-      convertWebpToPng: els.setConvertWebpToPng.checked,
-      floatingButtonEnabled: els.setFloatingEnabled.checked,
-      floatingButtonMode: undefined,
-      universalSniff: els.setUniversalSniff.checked,
-      minVideoSizeKB: S.parseMinSizeKB(els.setMinSizeKB.value)
-    };
-    sendMsg({ action: 'SAVE_SETTINGS', settings: nextSettings }).then(function (res) {
-      if (res && res.ok) {
-        state.settings = res.settings;
-        els.saveHint.hidden = false;
-        updateHeader();
-        setTimeout(function () { els.saveHint.hidden = true; }, 2200);
+  // Phase 3: request optional <all_urls> synchronously inside user gesture
+  els.setUniversalSniff.addEventListener('change', function () {
+    if (!els.setUniversalSniff.checked) return;
+    requestUniversalHostPermission(function (granted) {
+      if (!granted) {
+        els.setUniversalSniff.checked = false;
+        showToast('未授予全网访问权限，已关闭全网嗅探', true);
       }
     });
   });
 
+  els.btnSaveSettings.addEventListener('click', function () {
+    if (els.setUniversalSniff.checked) {
+      requestUniversalHostPermission(function (granted) {
+        if (!granted) {
+          els.setUniversalSniff.checked = false;
+          showToast('未授予全网访问权限，已关闭全网嗅探', true);
+        }
+        commitSettings(granted);
+      });
+      return;
+    }
+    commitSettings(false);
+  });
+
   els.btnRecord.addEventListener('click', function () {
     if (state.isRecording) {
-      sendMsg({ action: 'STOP_RECORD', tabId: state.tabId }).then(function (res) {
+      sendMsg({ action: ACTIONS.STOP_RECORD, tabId: state.tabId }).then(function (res) {
         if (res && res.ok) showToast('正在导出录制视频...', false);
       });
       return;
     }
-    sendMsg({ action: 'TRIGGER_RECORD', tabId: state.tabId }).then(function (res) {
+    sendMsg({ action: ACTIONS.TRIGGER_RECORD, tabId: state.tabId }).then(function (res) {
       if (res && res.ok) {
         state.isRecording = true;
         state.recordElapsed = 0;
@@ -588,17 +627,20 @@
 
   chrome.runtime.onMessage.addListener(function (msg) {
     if (!msg || !msg.action) return;
-    if (msg.action === 'TAB_MEDIA_UPDATED' && msg.tabId === state.tabId) {
+    if (msg.action === ACTIONS.TAB_MEDIA_UPDATED && msg.tabId === state.tabId) {
       state.items = Array.isArray(msg.items) ? msg.items : [];
       if (msg.activeVideo !== undefined) state.activeVideo = msg.activeVideo;
       scheduleRender();
-    } else if (msg.action === 'ACTIVE_VIDEO_UPDATED' && msg.tabId === state.tabId) {
+    } else if (msg.action === ACTIONS.ACTIVE_VIDEO_UPDATED && msg.tabId === state.tabId) {
       state.activeVideo = msg.activeVideo || null;
       scheduleRender();
-    } else if (msg.action === 'DOWNLOAD_PROGRESS' && msg.itemId) {
+    } else if (msg.action === ACTIONS.DOWNLOAD_PROGRESS && msg.itemId) {
       state.progressByItemId[msg.itemId] = msg;
-      refreshCard(msg.itemId);
-    } else if (msg.action === 'RECORD_STATE' && msg.state) {
+      const entry = cardMap.get(msg.itemId);
+      if (entry) applyCardProgress(entry, msg);
+    } else if (msg.action === ACTIONS.RECORD_STATE && msg.state) {
+      // Bug #13b fix: ignore recording state broadcasts from other tabs
+      if (msg.tabId && state.tabId && msg.tabId !== state.tabId) return;
       state.isRecording = !!msg.state.recording;
       state.recordElapsed = msg.state.elapsed || 0;
       syncRecordButton();
