@@ -2,7 +2,7 @@
   'use strict';
 
   const MAX_BLOB_BYTES = 250 * 1024 * 1024; // 250 MB safety cap for single progressive/HLS file
-  const MAX_DASH_BYTES = 400 * 1024 * 1024; // 400 MB safety cap for combined Bilibili DASH tracks
+  const MAX_DASH_BYTES = 600 * 1024 * 1024; // 600 MB safety cap for combined DASH tracks (Bilibili & Douyin long videos)
   const RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
   const HLS_CONCURRENCY = 4;
   const HLS_MAX_RETRIES = 3;
@@ -238,7 +238,7 @@
       throw new Error('MP4 合成引擎未加载');
     }
     if (!audioUrl) {
-      throw new Error('缺少音频轨地址，请刷新 B站 页面后重新获取');
+      throw new Error('缺少伴音轨地址，请刷新页面后重新播放');
     }
 
     let lastReportTs = 0;

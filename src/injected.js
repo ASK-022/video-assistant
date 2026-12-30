@@ -454,14 +454,85 @@
     return nonWebp.concat(webp);
   }
 
+  function getDouyinDetailId() {
+    if (!IS_DOUYIN) return '';
+    const p = location.pathname || '';
+    const m = p.match(/\/(?:video|note)\/(\d{10,})/);
+    if (m) return m[1];
+    try {
+      const mid = new URLSearchParams(location.search).get('modal_id') || '';
+      if (/^\d{10,}$/.test(mid)) return mid;
+    } catch (_) {}
+    return '';
+  }
+
+  function extractDouyinPlayUrl(addr) {
+    if (!addr) return '';
+    if (typeof addr === 'string') return normalizeNoWatermark(addr);
+    if (Array.isArray(addr)) {
+      for (let i = 0; i < addr.length; i++) {
+        const entry = addr[i];
+        if (typeof entry === 'string' && isHttpUrl(entry)) return normalizeNoWatermark(entry);
+        if (entry && typeof entry === 'object' && typeof entry.src === 'string' && isHttpUrl(entry.src)) {
+          return normalizeNoWatermark(entry.src);
+        }
+      }
+      return '';
+    }
+    if (typeof addr === 'object') {
+      const list = addr.url_list || addr.urlList;
+      if (Array.isArray(list)) {
+        for (let i = 0; i < list.length; i++) {
+          if (typeof list[i] === 'string' && isHttpUrl(list[i])) return normalizeNoWatermark(list[i]);
+        }
+      }
+      if (typeof addr.src === 'string' && isHttpUrl(addr.src)) return normalizeNoWatermark(addr.src);
+      if (typeof addr.url === 'string' && isHttpUrl(addr.url)) return normalizeNoWatermark(addr.url);
+    }
+    return '';
+  }
+
+  function extractDouyinDashAudio(v) {
+    if (!v || typeof v !== 'object') return '';
+    const lists = [v.bit_rate_audio, v.bitRateAudioList, v.dash_audio];
+    let bestUrl = '';
+    let bestBr = -1;
+    for (let li = 0; li < lists.length; li++) {
+      const arr = lists[li];
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (!item || typeof item !== 'object') continue;
+        const meta = item.audio_meta || item.audioMeta || item;
+        const u = extractDouyinPlayUrl(meta.url_list || meta.urlList || meta.play_addr || meta.playAddr || item.url_list || item.play_addr || item.playAddr || item.src || meta.src);
+        if (!u) continue;
+        const br = Number(meta.bitrate || meta.bit_rate || item.bit_rate || item.bitRate || 0);
+        if (br >= bestBr) {
+          bestBr = br;
+          bestUrl = u;
+        }
+      }
+    }
+    return bestUrl;
+  }
+
   function extractFromAweme(aweme, outMedia, outHints) {
     if (!aweme || typeof aweme !== 'object') return false;
-    const target = aweme.aweme_info && typeof aweme.aweme_info === 'object' ? aweme.aweme_info : aweme;
-    if (!target.aweme_id && !target.video && !Array.isArray(target.images)) return false;
+    const target = aweme.aweme_info || aweme.awemeInfo || aweme;
+    if (!target || typeof target !== 'object') return false;
+    const rawId = target.aweme_id || target.awemeId;
+    if (!rawId && !target.video && !Array.isArray(target.images)) return false;
 
-    const awemeId = target.aweme_id ? String(target.aweme_id) : pickId(target);
+    const awemeId = rawId ? String(rawId) : pickId(target);
+
+    // Strict detail-page isolation on Douyin: ignore sidebar/related/mix videos & hints
+    const detailId = getDouyinDetailId();
+    if (IS_DOUYIN && detailId && awemeId && awemeId !== detailId) {
+      return false;
+    }
+
     const title = pickString(target, TITLE_KEYS);
-    const author = pickAuthor(target);
+    const author = pickAuthor(target) || (target.authorInfo && pickString(target.authorInfo, AUTHOR_KEYS)) || '';
     const cover = pickCover(target);
 
     if (awemeId || title) {
@@ -504,9 +575,7 @@
         }
         // Douyin 实况图 (Live Photo video embedded inside images[i].video)
         if (img.video && typeof img.video === 'object') {
-          const lpUrl = normalizeNoWatermark(
-            pickFirstUrlFromField(img.video.play_addr_h264) || pickFirstUrlFromField(img.video.play_addr)
-          );
+          const lpUrl = extractDouyinPlayUrl(img.video.play_addr_h264 || img.video.play_addr || img.video.playAddr);
           if (lpUrl) {
             outMedia.push({
               url: lpUrl,
@@ -539,73 +608,115 @@
       const width = Number(v.width) || 0;
       const height = Number(v.height) || 0;
       const duration = normalizeDuration(v.duration || target.duration);
+      const dashAudioUrl = extractDouyinDashAudio(v);
 
-      let bestH264 = null;
-      let bestAny = null;
+      let progH264 = null;
+      let progAny = null;
+      let dashH264 = null;
+      let dashAny = null;
 
-      if (Array.isArray(v.bit_rate)) {
-        for (let i = 0; i < v.bit_rate.length; i++) {
-          const br = v.bit_rate[i];
-          if (!br || !br.play_addr) continue;
-          const u = normalizeNoWatermark(pickFirstUrlFromField(br.play_addr));
-          if (!u) continue;
-          const isHevc = br.is_h265 === 1 || br.is_bytevc1 === 1 || br.codec_type === 1;
-          const score = Number(br.bit_rate) || 0;
-          const dataSize = Number(br.play_addr.data_size) || 0;
-          const cand = {
-            url: u,
-            codec: isHevc ? 'HEVC' : 'H.264',
-            score: score,
-            size: dataSize,
-            width: Number(br.play_addr.width) || width,
-            height: Number(br.play_addr.height) || height
-          };
-          if (!isHevc && (!bestH264 || cand.score > bestH264.score)) bestH264 = cand;
-          if (!bestAny || cand.score > bestAny.score) bestAny = cand;
+      const brList = Array.isArray(v.bit_rate) ? v.bit_rate : (Array.isArray(v.bitRateList) ? v.bitRateList : []);
+      for (let i = 0; i < brList.length; i++) {
+        const br = brList[i];
+        if (!br || typeof br !== 'object') continue;
+        const addrObj = br.play_addr || br.playAddr || br.playApi;
+        const u = extractDouyinPlayUrl(addrObj);
+        if (!u) continue;
+        const isHevc = br.is_h265 === 1 || br.isH265 === 1 || br.is_bytevc1 === 1 || br.codec_type === 1;
+        const isDashTrack =
+          br.format === 'dash' ||
+          br.is_dash === 1 ||
+          br.is_dash === true ||
+          /video_only/i.test(u) ||
+          /mime_type=video/i.test(u) && /v=1&a=0|media_type=1/i.test(u);
+        const score = Number(br.bit_rate || br.bitRate) || 0;
+        const dataSize = Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || br.dataSize || 0);
+        const cand = {
+          url: u,
+          codec: isHevc ? 'HEVC' : 'H.264',
+          score: score,
+          size: dataSize,
+          width: Number((addrObj && addrObj.width) || br.width) || width,
+          height: Number((addrObj && addrObj.height) || br.height) || height,
+          isDash: isDashTrack
+        };
+        if (isDashTrack) {
+          if (!isHevc && (!dashH264 || cand.score > dashH264.score)) dashH264 = cand;
+          if (!dashAny || cand.score > dashAny.score) dashAny = cand;
+        } else {
+          if (!isHevc && (!progH264 || cand.score > progH264.score)) progH264 = cand;
+          if (!progAny || cand.score > progAny.score) progAny = cand;
         }
       }
 
-      if (!bestH264 && v.play_addr_h264) {
-        const u = normalizeNoWatermark(pickFirstUrlFromField(v.play_addr_h264));
-        if (u) {
-          bestH264 = {
+      if (!progH264 && (v.play_addr_h264 || v.playAddr)) {
+        const addrObj = v.play_addr_h264 || v.playAddr;
+        const u = extractDouyinPlayUrl(addrObj);
+        if (u && !/video_only/i.test(u)) {
+          progH264 = {
             url: u,
             codec: 'H.264',
             score: 1,
-            size: Number(v.play_addr_h264.data_size) || 0,
-            width: Number(v.play_addr_h264.width) || width,
-            height: Number(v.play_addr_h264.height) || height
+            size: Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || 0),
+            width: Number((addrObj && addrObj.width) || width) || width,
+            height: Number((addrObj && addrObj.height) || height) || height,
+            isDash: false
           };
         }
       }
 
-      if (!bestAny && v.play_addr) {
-        const u = normalizeNoWatermark(pickFirstUrlFromField(v.play_addr));
-        if (u) {
-          bestAny = {
+      if (!progAny && (v.play_addr || v.playApi)) {
+        const addrObj = v.play_addr || v.playApi;
+        const u = extractDouyinPlayUrl(addrObj);
+        if (u && !/video_only/i.test(u)) {
+          progAny = {
             url: u,
-            codec: bestH264 ? 'H.264' : '未知',
+            codec: progH264 ? 'H.264' : '未知',
             score: 1,
-            size: Number(v.play_addr.data_size) || 0,
-            width: Number(v.play_addr.width) || width,
-            height: Number(v.play_addr.height) || height
+            size: Number((addrObj && (addrObj.data_size || addrObj.dataSize)) || 0),
+            width: Number((addrObj && addrObj.width) || width) || width,
+            height: Number((addrObj && addrObj.height) || height) || height,
+            isDash: false
           };
         }
       }
 
-      const chosen = bestH264 || bestAny;
-      if (chosen) {
-        const alt = bestAny && bestAny.url !== chosen.url ? bestAny : null;
+      const chosenProg = progH264 || progAny;
+      const chosenDash = dashH264 || dashAny;
+      if (chosenProg) {
+        const alt = progAny && progAny.url !== chosenProg.url ? progAny : null;
         outMedia.push({
-          url: chosen.url,
+          url: chosenProg.url,
           altUrl: alt ? alt.url : '',
           altCodec: alt ? alt.codec : '',
-          mediaType: M3U8_EXT_RE.test(chosen.url) ? 'm3u8' : 'video',
-          codec: chosen.codec,
-          quality: formatQualityLabel(chosen.width, chosen.height),
-          width: chosen.width,
-          height: chosen.height,
-          size: chosen.size,
+          mediaType: M3U8_EXT_RE.test(chosenProg.url) ? 'm3u8' : 'video',
+          codec: chosenProg.codec,
+          quality: formatQualityLabel(chosenProg.width, chosenProg.height),
+          width: chosenProg.width,
+          height: chosenProg.height,
+          size: chosenProg.size,
+          duration: duration,
+          awemeId: awemeId,
+          title: title,
+          author: author,
+          cover: cover,
+          platform: IS_DOUYIN ? 'douyin' : '',
+          source: 'api',
+          pageUrl: location.href,
+          referer: location.origin + '/',
+          ts: Date.now()
+        });
+        extracted = true;
+      } else if (chosenDash && dashAudioUrl) {
+        outMedia.push({
+          url: chosenDash.url,
+          audioUrl: dashAudioUrl,
+          mediaType: 'dash',
+          codec: chosenDash.codec,
+          quality: formatQualityLabel(chosenDash.width, chosenDash.height),
+          width: chosenDash.width,
+          height: chosenDash.height,
+          size: chosenDash.size,
           duration: duration,
           awemeId: awemeId,
           title: title,
@@ -1568,8 +1679,8 @@
     }
 
     // Douyin + Compass suite
-    if (data.aweme_detail) {
-      extractFromAweme(data.aweme_detail, outMedia, outHints);
+    if (data.aweme_detail || data.awemeDetail) {
+      extractFromAweme(data.aweme_detail || data.awemeDetail, outMedia, outHints);
     }
     if (Array.isArray(data.aweme_list)) {
       data.aweme_list.forEach(function (a) {
@@ -1582,7 +1693,9 @@
       });
     }
 
-    const shouldGenericScan = outMedia.length === 0 || !IS_DOUYIN || MEDIA_HINT_RE.test(urlStr);
+    const onDouyinDetail = IS_DOUYIN && !!getDouyinDetailId();
+    // Skip generic scan on Douyin detail pages so sidebar/related payloads never leak
+    const shouldGenericScan = !onDouyinDetail && (outMedia.length === 0 || !IS_DOUYIN || MEDIA_HINT_RE.test(urlStr));
     if (shouldGenericScan) {
       scanGenericJson(data, outMedia, outHints);
     }
@@ -1690,8 +1803,160 @@
     } catch (_) {}
   }
 
+  function extractEnclosingJsonObject(text, anchorIndex) {
+    if (!text || anchorIndex < 0) return null;
+    // Walk backward to nearest '{' that starts an object containing the anchor
+    let start = anchorIndex;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = anchorIndex; i >= 0 && anchorIndex - i < 50000; i--) {
+      const ch = text[i];
+      if (ch === '{') {
+        if (depth === 0) {
+          start = i;
+          // Verify this object spans across the anchor and parses cleanly
+          const obj = tryParseBalancedObject(text, start);
+          if (obj && (obj.video || obj.aweme_id || obj.awemeId || Array.isArray(obj.images))) {
+            return obj;
+          }
+        } else {
+          depth--;
+        }
+      } else if (ch === '}') {
+        depth++;
+      }
+    }
+    void inStr; void esc;
+    return null;
+  }
+
+  function tryParseBalancedObject(text, start) {
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    const limit = Math.min(text.length, start + 250000);
+    for (let i = start; i < limit; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === '\\') {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(text.slice(start, i + 1));
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function scanDouyinSsrState() {
+    if (!IS_DOUYIN) return;
+    const detailId = getDouyinDetailId();
+    const outMedia = [];
+    const outHints = [];
+
+    // 1. window._ROUTER_DATA
+    try {
+      const rd = window._ROUTER_DATA;
+      if (rd && typeof rd === 'object') {
+        const seen = new WeakSet();
+        const walkRd = function (node, depth) {
+          if (!node || typeof node !== 'object' || depth > 8 || seen.has(node)) return;
+          seen.add(node);
+          if (Array.isArray(node)) {
+            for (let i = 0; i < node.length; i++) walkRd(node[i], depth + 1);
+            return;
+          }
+          if (node.aweme_detail || node.awemeDetail) {
+            extractFromAweme(node.aweme_detail || node.awemeDetail, outMedia, outHints);
+            return;
+          }
+          if ((node.aweme_id || node.awemeId) && (node.video || Array.isArray(node.images))) {
+            extractFromAweme(node, outMedia, outHints);
+            return;
+          }
+          const keys = Object.keys(node);
+          for (let i = 0; i < keys.length; i++) walkRd(node[keys[i]], depth + 1);
+        };
+        walkRd(rd, 0);
+      }
+    } catch (_) {}
+
+    // 2. self.__pace_f React Flight SSR chunks
+    try {
+      const chunks = [];
+      const pace = window.__pace_f;
+      if (Array.isArray(pace)) {
+        for (let i = 0; i < pace.length; i++) {
+          const entry = pace[i];
+          if (Array.isArray(entry) && typeof entry[1] === 'string') {
+            chunks.push(entry[1]);
+          }
+        }
+      }
+      if (!chunks.length) {
+        const scripts = document.querySelectorAll('script');
+        for (let i = 0; i < scripts.length; i++) {
+          const t = scripts[i].textContent || '';
+          if (t.indexOf('__pace_f.push') === -1) continue;
+          const re = /__pace_f\.push\(\[\s*\d+\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)/g;
+          let m;
+          while ((m = re.exec(t)) !== null) {
+            try {
+              const decoded = JSON.parse(m[1]);
+              if (typeof decoded === 'string') chunks.push(decoded);
+            } catch (_) {}
+          }
+        }
+      }
+
+      const pacePattern = detailId
+        ? new RegExp('"aweme(?:Id|_id)"\\s*:\\s*"' + detailId + '"')
+        : /"(?:bitRateList|playAddr|bit_rate)"\s*:/;
+
+      for (let c = 0; c < chunks.length && !outMedia.length; c++) {
+        const chunk = chunks[c];
+        if (!chunk || chunk.length < 30) continue;
+        let searchFrom = 0;
+        let tries = 0;
+        while (tries < 8) {
+          const match = pacePattern.exec(chunk.slice(searchFrom));
+          if (!match) break;
+          const pos = searchFrom + match.index;
+          const obj = extractEnclosingJsonObject(chunk, pos);
+          if (obj && extractFromAweme(obj, outMedia, outHints)) {
+            break;
+          }
+          searchFrom = pos + match[0].length;
+          tries++;
+        }
+      }
+    } catch (_) {}
+
+    if (outHints.length) emitMetaHints(outHints);
+    if (outMedia.length) emitMediaBatch(outMedia);
+  }
+
   function runAllStateScans() {
     parseRenderData();
+    scanDouyinSsrState();
     scanXhsInitialState();
     scanBiliInitialState();
   }
@@ -1725,7 +1990,7 @@
     }, 550);
   }
 
-  if (IS_XHS || IS_BILI) {
+  if (IS_DOUYIN || IS_XHS || IS_BILI) {
     const origPush = history.pushState;
     const origReplace = history.replaceState;
     history.pushState = function () {

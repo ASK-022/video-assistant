@@ -650,16 +650,30 @@
     return box('trak', children);
   }
 
-  function muxFmp4Tracks(videoU8, audioU8) {
-    if (!videoU8 || !videoU8.byteLength) {
+  function muxFmp4Tracks(trackAU8, trackBU8) {
+    if (!trackAU8 || !trackAU8.byteLength) {
       throw new Error('缺少视频轨数据');
     }
-    if (!audioU8 || !audioU8.byteLength) {
+    if (!trackBU8 || !trackBU8.byteLength) {
       throw new Error('缺少音频轨数据');
     }
 
-    const videoTrack = parseFmp4Track(videoU8);
-    const audioTrack = parseFmp4Track(audioU8);
+    const t1 = parseFmp4Track(trackAU8);
+    const t2 = parseFmp4Track(trackBU8);
+
+    let videoTrack = null;
+    let audioTrack = null;
+    if (t1.handlerType === 'vide' && t2.handlerType === 'soun') {
+      videoTrack = t1;
+      audioTrack = t2;
+    } else if (t1.handlerType === 'soun' && t2.handlerType === 'vide') {
+      videoTrack = t2;
+      audioTrack = t1;
+    } else {
+      throw new Error(
+        '未检测到匹配的音视频双轨（检测到 ' + t1.handlerType + ' + ' + t2.handlerType + '），无法合成'
+      );
+    }
 
     const vChunks = groupSamplesIntoChunks(videoTrack, 1.0);
     const aChunks = groupSamplesIntoChunks(audioTrack, 1.0);

@@ -153,7 +153,10 @@
     return (
       lower.includes('mime_type=audio') ||
       lower.includes('audio_mp4') ||
+      lower.includes('audio_only') ||
       lower.includes('media_type=audio') ||
+      lower.includes('media_type=2') ||
+      lower.includes('v=0&a=1') ||
       lower.includes('/audio/') ||
       /\.(mp3|m4a|aac|ogg|wav|flac)(\?|#|$)/i.test(lower)
     );

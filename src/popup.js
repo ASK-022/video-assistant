@@ -220,7 +220,8 @@
     const badges = document.createElement('div');
     badges.className = 'badges';
     if (item.mediaType === 'dash') {
-      badges.appendChild(makeBadge('B站合成MP4', 'dash'));
+      const dashLabel = item.platform === 'bilibili' ? 'B站合成MP4' : (item.platform === 'douyin' ? '抖音合成MP4' : '音画合成MP4');
+      badges.appendChild(makeBadge(dashLabel, 'dash'));
     } else if (item.isLivePhoto) {
       badges.appendChild(makeBadge('实况图', 'live'));
     } else if (item.mediaType === 'image') {

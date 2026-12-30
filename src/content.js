@@ -1002,7 +1002,7 @@
       const meta = document.createElement('div');
       meta.className = 'd-meta';
       const parts = [];
-      if (item.mediaType === 'dash') parts.push('B站合成MP4');
+      if (item.mediaType === 'dash') parts.push(item.platform === 'bilibili' ? 'B站合成MP4' : (item.platform === 'douyin' ? '抖音合成MP4' : '音画合成MP4'));
       else if (item.isLivePhoto) parts.push('实况图');
       else if (item.mediaType === 'image') parts.push(item.isCover ? '原图封面' : ('原图' + (item.imageIndex != null ? item.imageIndex + 1 : '')));
       else if (item.source === 'api') parts.push(item.platform === 'xhs' ? '小红书无水印' : 'API无水印');

@@ -43,11 +43,22 @@ let tabMetaHints = {}; // tabId -> MetaHint[]
 let tabMseInfo = {}; // tabId -> { blobUrl, hasVideoBuffer, hasAudioBuffer, isSplitDash, ts }
 let tabLastAudioTs = {}; // tabId -> number
 let tabOriginMap = {}; // tabId -> origin string
-let tabRouteKeyMap = {}; // tabId -> Bilibili BV+P / EP route key
+let tabRouteKeyMap = {}; // tabId -> detail-page route key (dy/xhs/bili)
+let tabSplitCandidates = {}; // tabId -> recent split DASH track candidates
 
 function getTabRouteKey(url) {
   const parsed = S.safeParseUrl(url);
   if (!parsed) return '';
+  if (S.isDouyinHost(parsed.hostname)) {
+    const m = parsed.pathname.match(/\/(?:video|note)\/(\d{10,})/);
+    if (m) return 'dy:' + m[1];
+    const mid = parsed.searchParams.get('modal_id') || '';
+    if (/^\d{10,}$/.test(mid)) return 'dy:' + mid;
+  }
+  if (S.isXhsHost(parsed.hostname)) {
+    const m = parsed.pathname.match(/\/(?:explore|discovery\/item|note)\/([a-zA-Z0-9]+)/);
+    if (m) return 'xhs:' + m[1];
+  }
   if (S.isBiliHost(parsed.hostname)) {
     const bv = parsed.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
     if (bv) {
@@ -58,6 +69,12 @@ function getTabRouteKey(url) {
     if (ep) return 'bili:ep' + ep[1];
   }
   return '';
+}
+
+function getRouteEntityId(routeKey) {
+  if (!routeKey) return '';
+  const idx = routeKey.indexOf(':');
+  return idx >= 0 ? routeKey.slice(idx + 1) : '';
 }
 
 const reqHeadersCache = new Map();
@@ -222,6 +239,7 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabLastAudioTs[tabId];
   delete tabOriginMap[tabId];
   delete tabRouteKeyMap[tabId];
+  delete tabSplitCandidates[tabId];
   schedulePersist();
 });
 
@@ -240,17 +258,18 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
     const nextRouteKey = getTabRouteKey(changeInfo.url);
     const prevRouteKey = tabRouteKeyMap[tabId] || '';
     const originChanged = prevOrigin && prevOrigin !== parsed.origin;
-    const biliRouteChanged = prevRouteKey && nextRouteKey && prevRouteKey !== nextRouteKey;
+    const detailRouteChanged = nextRouteKey && prevRouteKey !== nextRouteKey;
 
-    if (originChanged || biliRouteChanged) {
+    if (originChanged || detailRouteChanged) {
       tabMedia[tabId] = [];
       tabMetaHints[tabId] = [];
       tabMseInfo[tabId] = null;
       delete tabLastAudioTs[tabId];
+      delete tabSplitCandidates[tabId];
       notifyTabMediaUpdated(tabId);
     }
     tabOriginMap[tabId] = parsed.origin;
-    if (nextRouteKey) tabRouteKeyMap[tabId] = nextRouteKey;
+    tabRouteKeyMap[tabId] = nextRouteKey;
     schedulePersist();
   });
 });
@@ -275,7 +294,9 @@ function enrichItemWithHints(tabId, item) {
     }
   }
 
-  if (!matched && (!item.title || item.source === 'sniff')) {
+  // On detail pages, never hijack titles from unrelated nearby META_HINTs
+  const onDetailPage = !!getTabRouteKey(item.pageUrl || '');
+  if (!matched && !onDetailPage && (!item.title || item.source === 'sniff')) {
     const now = item.ts || Date.now();
     for (let i = 0; i < hints.length; i++) {
       const h = hints[i];
@@ -500,10 +521,22 @@ chrome.webRequest.onHeadersReceived.addListener(
         const tabParsed = S.safeParseUrl(tabUrl);
         const tabHost = tabParsed ? tabParsed.hostname : '';
         const existingList = tabMedia[details.tabId] || [];
+        const routeKey = getTabRouteKey(tabUrl);
+        const routeId = getRouteEntityId(routeKey);
 
         // Always suppress raw .m4s fragments on Bilibili (incomplete single-track chunks)
         if (S.isBiliHost(tabHost) && S.isM4sUrl(url)) {
           return;
+        }
+
+        // On Douyin detail pages, skip raw webRequest chunks if structured API video/dash already exists
+        if (S.isDouyinHost(tabHost) && routeId) {
+          const hasApiPlayable = existingList.some(function (it) {
+            return it.source === 'api' &&
+              (it.mediaType === 'video' || it.mediaType === 'dash') &&
+              (!it.awemeId || String(it.awemeId) === routeId);
+          });
+          if (hasApiPlayable) return;
         }
 
         const minBytes = Math.max(0, Number(settings.minVideoSizeKB) || 100) * 1024;
@@ -522,22 +555,97 @@ chrome.webRequest.onHeadersReceived.addListener(
         }
 
         const mseInfo = tabMseInfo[details.tabId];
-        const recentAudio = tabLastAudioTs[details.tabId] && (now - tabLastAudioTs[details.tabId] <= 4000);
-        const splitDashWarning = mediaType === 'video' && (recentAudio || !!(mseInfo && mseInfo.isSplitDash));
+        const recentAudio = tabLastAudioTs[details.tabId] && (now - tabLastAudioTs[details.tabId] <= 8000);
+        const isSplitLikely = !!(mseInfo && mseInfo.isSplitDash) || !!recentAudio;
+        const splitDashWarning = mediaType === 'video' && isSplitLikely;
 
         const fallbackRef = tabParsed ? tabParsed.origin + '/' : '';
         const referer = (reqMeta && reqMeta.referer) || fallbackRef;
-
         const tabTitleClean = (tab.title || '').replace(/[-_–|].*(抖音|罗盘|抖店|巨量|小红书|哔哩哔哩).*$/, '').trim();
+        const isByteVod = /douyinvod\.com|bytevcloudapi\.com/i.test(url);
+
+        // Auto-pair sniffed Douyin/ByteDance split-DASH tracks into ONE lossless MP4 mux item
+        if (!looksM3u8 && isByteVod && (isSplitLikely || mediaType === 'audio')) {
+          if (!tabSplitCandidates[details.tabId]) tabSplitCandidates[details.tabId] = [];
+          const pool = tabSplitCandidates[details.tabId].filter(function (c) { return now - c.ts <= 15000; });
+          const candKey = S.normalizeMediaDedupKey(url);
+          const dupIdx = pool.findIndex(function (c) { return c.dedupKey === candKey; });
+          const entry = {
+            url: url,
+            dedupKey: candKey,
+            size: totalSize,
+            mediaType: mediaType,
+            referer: referer,
+            pageUrl: tabUrl,
+            title: tabTitleClean,
+            ts: now
+          };
+          if (dupIdx >= 0) {
+            pool[dupIdx].url = url;
+            pool[dupIdx].size = Math.max(pool[dupIdx].size || 0, totalSize);
+            pool[dupIdx].ts = now;
+          } else {
+            pool.push(entry);
+          }
+          if (pool.length > 6) pool.splice(0, pool.length - 6);
+          tabSplitCandidates[details.tabId] = pool;
+
+          // Look for a distinct pair: either video+audio OR two streams with clearly different sizes (e.g. 118MB + 40MB)
+          let pairA = null;
+          let pairB = null;
+          for (let i = 0; i < pool.length && !pairA; i++) {
+            for (let j = i + 1; j < pool.length; j++) {
+              const a = pool[i];
+              const b = pool[j];
+              const explicitPair = (a.mediaType === 'audio' && b.mediaType === 'video') || (a.mediaType === 'video' && b.mediaType === 'audio');
+              const larger = (a.size || 0) >= (b.size || 0) ? a : b;
+              const smaller = larger === a ? b : a;
+              const sizePair = isSplitLikely && smaller.size > 0 && larger.size >= smaller.size * 1.15;
+              if (explicitPair || sizePair) {
+                pairA = explicitPair ? (a.mediaType === 'video' ? a : b) : larger;
+                pairB = explicitPair ? (a.mediaType === 'audio' ? a : b) : smaller;
+                break;
+              }
+            }
+          }
+
+          if (pairA && pairB) {
+            // Remove the two raw single-track sniff entries from the list
+            tabMedia[details.tabId] = (tabMedia[details.tabId] || []).filter(function (it) {
+              if (it.source !== 'sniff') return true;
+              const k = S.normalizeMediaDedupKey(it.url);
+              return k !== pairA.dedupKey && k !== pairB.dedupKey;
+            });
+            addOrMergeMedia(details.tabId, {
+              url: pairA.url,
+              audioUrl: pairB.url,
+              mediaType: 'dash',
+              platform: S.isDouyinHost(tabHost) ? 'douyin' : '',
+              source: 'sniff',
+              size: (pairA.size || 0) + (pairB.size || 0),
+              awemeId: routeId || '',
+              pageUrl: tabUrl,
+              referer: pairA.referer || fallbackRef,
+              siteLabel: S.getSiteLabel(tabUrl),
+              title: tabTitleClean,
+              splitDashWarning: false,
+              ts: now
+            });
+            notifyTabMediaUpdated(details.tabId);
+            return;
+          }
+        }
+
         const added = addOrMergeMedia(details.tabId, {
           url: url,
           mediaType: mediaType,
           source: 'sniff',
           size: totalSize,
+          awemeId: routeId || '',
           pageUrl: tabUrl,
           referer: referer,
           siteLabel: S.getSiteLabel(tabUrl),
-          title: '',
+          title: routeId && tabTitleClean && tabTitleClean.length >= 2 ? tabTitleClean : '',
           splitDashWarning: splitDashWarning,
           ts: now
         });
