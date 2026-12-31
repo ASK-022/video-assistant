@@ -10,6 +10,7 @@
 
   const PILL_HIDE_GRACE_MS = 280;
   const DRAWER_RENDER_INTERVAL_MS = 300;
+  const EDGE_COLLAPSED_KEY = 'vaEdgeCollapsed';
   const drawerRowMap = new Map();
   let drawerSearch = '';
   let drawerFilter = 'all'; // 'all' | 'video' | 'image'
@@ -23,15 +24,62 @@
   let scopedPillState = null; // null | { text, kind, mode, videoEl, itemId, awemeId, src }
   let currentPillMode = 'video'; // 'video' | 'images'
   let drawerOpen = false;
+  let edgeCollapsed = true;
   let shadowRoot = null;
   let pillBtn = null;
   let badgeWrap = null;
+  let edgeDockEl = null;
+  let edgeHandleBtn = null;
+  let handleCountEl = null;
   let badgeCountEl = null;
   let drawerEl = null;
   let drawerTitleEl = null;
   let drawerSearchEl = null;
   let drawerTabsEl = null;
   let drawerListEl = null;
+
+  function applyEdgeCollapsedUi() {
+    if (badgeWrap) badgeWrap.classList.toggle('collapsed', edgeCollapsed);
+    if (edgeHandleBtn) edgeHandleBtn.setAttribute('aria-expanded', String(!edgeCollapsed));
+  }
+
+  function setEdgeCollapsed(next, persist) {
+    edgeCollapsed = !!next;
+    applyEdgeCollapsedUi();
+    if (persist !== false && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        const obj = {};
+        obj[EDGE_COLLAPSED_KEY] = edgeCollapsed;
+        chrome.storage.local.set(obj);
+      } catch (err) {
+        S.debugLog('floating-ui', 'save edgeCollapsed failed', err);
+      }
+    }
+  }
+
+  if (IS_TOP_FRAME && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      const defaults = {};
+      defaults[EDGE_COLLAPSED_KEY] = true;
+      chrome.storage.local.get(defaults, function (data) {
+        edgeCollapsed = !!(data && data[EDGE_COLLAPSED_KEY]);
+        applyEdgeCollapsedUi();
+      });
+    } catch (err) {
+      S.debugLog('floating-ui', 'load edgeCollapsed failed', err);
+    }
+    try {
+      if (chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+        chrome.storage.onChanged.addListener(function (changes, area) {
+          if (area !== 'local' || !changes || !changes[EDGE_COLLAPSED_KEY]) return;
+          edgeCollapsed = !!changes[EDGE_COLLAPSED_KEY].newValue;
+          applyEdgeCollapsedUi();
+        });
+      }
+    } catch (err) {
+      S.debugLog('floating-ui', 'watch edgeCollapsed failed', err);
+    }
+  }
 
   function pickImageViewerElement() {
     const selectors = [
@@ -72,6 +120,9 @@
     shadowRoot = null;
     pillBtn = null;
     badgeWrap = null;
+    edgeDockEl = null;
+    edgeHandleBtn = null;
+    handleCountEl = null;
     badgeCountEl = null;
     drawerEl = null;
     drawerTitleEl = null;
@@ -140,25 +191,82 @@
         pointer-events: none;
         z-index: 2147483641;
       }
-      .edge-badge {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 7px 10px 7px 11px;
+      .edge-dock {
+        display: inline-flex;
+        align-items: stretch;
         border-radius: 999px 0 0 999px;
         border: 1px solid rgba(34, 211, 238, 0.35);
         border-right: none;
         background: rgba(15, 23, 42, 0.92);
+        box-shadow: -4px 6px 18px rgba(2, 6, 23, 0.38);
+        overflow: hidden;
+        pointer-events: auto;
+        user-select: none;
+        contain: layout style paint;
+      }
+      .edge-wrap.collapsed .edge-dock { display: none; }
+      .edge-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 9px 7px 11px;
+        border: none;
+        background: transparent;
         color: #f1f5f9;
         font-size: 12px;
         font-weight: 600;
         cursor: pointer;
-        pointer-events: auto;
-        box-shadow: -4px 6px 18px rgba(2, 6, 23, 0.38);
-        user-select: none;
-        transition: background .15s ease, padding-right .15s ease;
+        transition: background .15s ease;
       }
-      .edge-badge:hover { background: rgba(15, 23, 42, 0.98); padding-right: 14px; }
+      .edge-badge:hover { background: rgba(30, 41, 59, 0.9); }
+      .edge-fold {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        padding: 0;
+        border: none;
+        border-left: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(15, 23, 42, 0.5);
+        color: #94a3b8;
+        font-size: 14px;
+        font-weight: 700;
+        line-height: 1;
+        cursor: pointer;
+        transition: background .15s ease, color .15s ease;
+      }
+      .edge-fold:hover { background: rgba(34, 211, 238, 0.2); color: #f8fafc; }
+      .edge-handle {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 2px;
+        width: 22px;
+        min-height: 46px;
+        padding: 6px 2px 6px 3px;
+        border-radius: 10px 0 0 10px;
+        border: 1px solid rgba(34, 211, 238, 0.38);
+        border-right: none;
+        background: rgba(15, 23, 42, 0.78);
+        color: #e2e8f0;
+        cursor: pointer;
+        pointer-events: auto;
+        user-select: none;
+        box-shadow: -3px 4px 14px rgba(2, 6, 23, 0.36);
+        opacity: 0.78;
+        transition: opacity .15s ease, width .15s ease, background .15s ease, border-color .15s ease;
+        contain: layout style paint;
+      }
+      .edge-wrap.collapsed .edge-handle { display: inline-flex; }
+      .edge-handle:hover {
+        opacity: 1;
+        width: 26px;
+        background: rgba(15, 23, 42, 0.96);
+        border-color: rgba(34, 211, 238, 0.68);
+      }
+      .edge-handle-arrow { font-size: 13px; font-weight: 700; line-height: 1; color: #67e8f9; }
+      .edge-handle-count { font-size: 10px; font-weight: 700; line-height: 1.1; color: #f8fafc; }
       .edge-count {
         min-width: 18px;
         height: 18px;
@@ -402,9 +510,36 @@
     if (IS_TOP_FRAME) {
       badgeWrap = document.createElement('div');
       badgeWrap.className = 'edge-wrap';
+
+      let moved = false;
+      const bindVerticalDrag = function (el) {
+        el.addEventListener('mousedown', function (e) {
+          if (e.button !== 0) return;
+          const startY = e.clientY;
+          const r = badgeWrap.getBoundingClientRect();
+          const startTop = r.top + r.height / 2;
+          moved = false;
+          const onMove = function (me) {
+            const dy = me.clientY - startY;
+            if (Math.abs(dy) > 4) moved = true;
+            const nextTop = Math.max(48, Math.min(window.innerHeight - 48, startTop + dy));
+            badgeWrap.style.top = nextTop + 'px';
+          };
+          const onUp = function () {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+          };
+          window.addEventListener('mousemove', onMove, { passive: true });
+          window.addEventListener('mouseup', onUp, { once: true });
+        });
+      };
+
+      edgeDockEl = document.createElement('div');
+      edgeDockEl.className = 'edge-dock';
       const badge = document.createElement('button');
       badge.type = 'button';
       badge.className = 'edge-badge';
+      badge.title = '打开视频助手列表';
       const bText = document.createElement('span');
       bText.textContent = '视频助手';
       badgeCountEl = document.createElement('span');
@@ -413,33 +548,56 @@
       badge.appendChild(bText);
       badge.appendChild(badgeCountEl);
 
-      let moved = false;
-      badge.addEventListener('mousedown', function (e) {
-        const startY = e.clientY;
-        const r = badgeWrap.getBoundingClientRect();
-        const startTop = r.top + r.height / 2;
-        moved = false;
-        const onMove = function (me) {
-          const dy = me.clientY - startY;
-          if (Math.abs(dy) > 4) moved = true;
-          const nextTop = Math.max(48, Math.min(window.innerHeight - 48, startTop + dy));
-          badgeWrap.style.top = nextTop + 'px';
-        };
-        const onUp = function () {
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-        };
-        window.addEventListener('mousemove', onMove, { passive: true });
-        window.addEventListener('mouseup', onUp, { once: true });
-      });
+      const foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'edge-fold';
+      foldBtn.title = '折叠到侧边';
+      foldBtn.setAttribute('aria-label', '折叠到侧边');
+      foldBtn.textContent = '›';
+
       badge.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
         if (moved) return;
         toggleDrawer();
       });
+      foldBtn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (moved) return;
+        setEdgeCollapsed(true, true);
+      });
 
-      badgeWrap.appendChild(badge);
+      edgeDockEl.appendChild(badge);
+      edgeDockEl.appendChild(foldBtn);
+
+      edgeHandleBtn = document.createElement('button');
+      edgeHandleBtn.type = 'button';
+      edgeHandleBtn.className = 'edge-handle';
+      edgeHandleBtn.title = '展开视频助手';
+      edgeHandleBtn.setAttribute('aria-label', '展开视频助手');
+      const arrowEl = document.createElement('span');
+      arrowEl.className = 'edge-handle-arrow';
+      arrowEl.textContent = '‹';
+      handleCountEl = document.createElement('span');
+      handleCountEl.className = 'edge-handle-count';
+      handleCountEl.textContent = '0';
+      edgeHandleBtn.appendChild(arrowEl);
+      edgeHandleBtn.appendChild(handleCountEl);
+
+      edgeHandleBtn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (moved) return;
+        setEdgeCollapsed(false, true);
+      });
+
+      bindVerticalDrag(edgeDockEl);
+      bindVerticalDrag(edgeHandleBtn);
+
+      badgeWrap.appendChild(edgeDockEl);
+      badgeWrap.appendChild(edgeHandleBtn);
+      applyEdgeCollapsedUi();
       shadowRoot.appendChild(badgeWrap);
     }
 
@@ -1176,6 +1334,8 @@
     const count = ctx.tabMediaCache.filter(function (it) { return it.mediaType !== 'audio'; }).length;
     if (count > 0 && !drawerOpen) {
       badgeCountEl.textContent = String(count);
+      if (handleCountEl) handleCountEl.textContent = count > 99 ? '99+' : String(count);
+      if (edgeHandleBtn) edgeHandleBtn.title = '展开视频助手（已捕获 ' + count + '）';
       badgeWrap.style.display = 'flex';
     } else {
       badgeWrap.style.display = 'none';
